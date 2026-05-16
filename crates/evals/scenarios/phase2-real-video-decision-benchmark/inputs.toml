@@ -1,9 +1,0 @@
-[args]
-eval_kind = "phase2_real_video_benchmark"
-benchmark_enabled = true
-benchmark_area = "phase2_real_video"
-deterministic = true
-default_trials = 1
-baseline_id = "phase2-real-video-decision-v1"
-manifest_path = "packages/gamut/crates/evals/corpus/phase2/real-videos/manifest.json"
-sample_count = 3

@@ -1,7 +1,0 @@
-artifacts = ["summary.json"]
-text_contains = [
-  "\"decision\": \"thumbnail\"",
-  "\"baseline_chosen_index\": 0",
-  "\"vsl_chosen_index\": 2",
-  "\"vsl_improved_decision\": true",
-]

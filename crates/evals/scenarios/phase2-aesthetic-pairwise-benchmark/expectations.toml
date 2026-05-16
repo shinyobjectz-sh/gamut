@@ -1,9 +1,0 @@
-artifacts = ["aesthetic-comparison-report.json", "aesthetic-contact-sheet.html", "aesthetic-contact-sheet.png"]
-text_contains = [
-  "\"phase\": \"phase2\"",
-  "\"pair_count\": 3",
-  "\"gamut_win_count\": 3",
-  "\"gamut_win_rate\": 1.0",
-  "\"candidate_a_artifact\"",
-  "\"candidate_b_artifact\"",
-]

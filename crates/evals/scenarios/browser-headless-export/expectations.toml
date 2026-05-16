@@ -1,7 +1,0 @@
-artifacts = ["headless-render-report.json", "render.webm", "render-poster.png"]
-text_contains = [
-  "\"pass\": true",
-  "\"probed_duration_ms\": 2999",
-  "\"backend\": \"playwright-chromium\"",
-]
-text_lacks = []

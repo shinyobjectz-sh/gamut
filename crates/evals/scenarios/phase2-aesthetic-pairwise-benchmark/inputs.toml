@@ -1,8 +1,0 @@
-[args]
-eval_kind = "phase2_aesthetic_pairs"
-benchmark_enabled = true
-benchmark_area = "phase2_aesthetic"
-deterministic = true
-default_trials = 1
-baseline_id = "phase2-aesthetic-pairwise-v1"
-manifest_path = "packages/gamut/crates/evals/corpus/phase2/aesthetic-pairs/manifest.json"

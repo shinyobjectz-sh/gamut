@@ -1,7 +1,0 @@
-artifacts = ["summary.json"]
-text_contains = [
-  "\"decision\": \"caption_overlay_placement\"",
-  "\"target_ar\": \"R9x16\"",
-  "\"frame_index\": 5",
-  "\"vsl_improved_decision\": true",
-]

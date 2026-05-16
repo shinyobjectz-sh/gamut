@@ -1,9 +1,0 @@
-{
-  "version": 1,
-  "assets": [
-    {"id": "prep-hands", "kind": "clip", "path": "../../real-videos/manifest.json#pexels-demo-cooking", "duration_ms": 20320, "aspect_ratio": "16x9", "tags": ["cooking", "hands", "prep", "intro"], "source": "phase2-real-video"},
-    {"id": "step-action", "kind": "clip", "path": "../../real-videos/manifest.json#pexels-5940473", "duration_ms": 12960, "aspect_ratio": "16x9", "tags": ["action", "step", "process", "body"], "source": "phase2-real-video"},
-    {"id": "final-detail", "kind": "clip", "path": "../../real-videos/manifest.json#pexels-2910036", "duration_ms": 12636, "aspect_ratio": "16x9", "tags": ["detail", "finish", "plating", "cta"], "source": "phase2-real-video"}
-  ],
-  "brand": {"palette": ["#1F2937", "#FEF3C7", "#EF4444"], "voice": "warm, precise, helpful"}
-}

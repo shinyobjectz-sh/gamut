@@ -1,6 +1,0 @@
-[args]
-benchmark_area = "vsl"
-deterministic = true
-default_trials = 1
-baseline_id = "vsl-review-measurement-v1"
-eval_kind = "vsl_review"

@@ -1,9 +1,0 @@
-{
-  "version": 1,
-  "assets": [
-    {"id": "wide-establishing", "kind": "clip", "path": "../../real-videos/manifest.json#pexels-16873592", "duration_ms": 11443, "aspect_ratio": "16x9", "tags": ["wide", "establishing", "exterior", "intro"], "source": "phase2-real-video"},
-    {"id": "room-motion", "kind": "clip", "path": "../../real-videos/manifest.json#pexels-17017654", "duration_ms": 13830, "aspect_ratio": "16x9", "tags": ["interior", "motion", "room", "body"], "source": "phase2-real-video"},
-    {"id": "vertical-detail", "kind": "clip", "path": "../../real-videos/manifest.json#pexels-8724315", "duration_ms": 32640, "aspect_ratio": "9x16", "tags": ["vertical", "detail", "social", "cta"], "source": "phase2-real-video"}
-  ],
-  "brand": {"palette": ["#0F172A", "#FFFFFF", "#D4AF37"], "voice": "calm, premium, specific"}
-}

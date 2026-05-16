@@ -1,9 +1,0 @@
-{
-  "version": 1,
-  "assets": [
-    {"id": "founder-a-roll", "kind": "clip", "path": "../../real-videos/manifest.json#pexels-11889878", "duration_ms": 15080, "aspect_ratio": "16x9", "tags": ["founder", "speaker", "intro"], "source": "phase2-real-video"},
-    {"id": "product-proof", "kind": "clip", "path": "../../real-videos/manifest.json#pexels-7999352", "duration_ms": 11280, "aspect_ratio": "16x9", "tags": ["product", "proof", "detail", "body"], "source": "phase2-real-video"},
-    {"id": "vertical-social-cutaway", "kind": "clip", "path": "../../real-videos/manifest.json#pexels-7187116", "duration_ms": 14916, "aspect_ratio": "9x16", "tags": ["social", "cutaway", "person", "cta"], "source": "phase2-real-video"}
-  ],
-  "brand": {"palette": ["#111827", "#F9FAFB", "#38BDF8"], "voice": "direct, reflective, confident"}
-}

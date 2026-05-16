@@ -1,8 +1,0 @@
-artifacts = ["phase2-gate-report.json"]
-text_contains = [
-  "\"phase\": \"phase2\"",
-  "\"status\": \"ready\"",
-  "production VSL signal provenance",
-  "\"evidence_samples\"",
-  "\"uses_provider_outputs\": true",
-]

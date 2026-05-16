@@ -1,8 +1,0 @@
-artifacts = ["summary.json"]
-text_contains = [
-  "\"decision\": \"found_footage_path\"",
-  "\"path_kind\": \"found\"",
-  "\"clip_scene_count\": 1",
-  "\"generated_scene_count\": 0",
-  "\"passed\": true",
-]

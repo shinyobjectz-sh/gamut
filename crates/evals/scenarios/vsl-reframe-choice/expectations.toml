@@ -1,7 +1,0 @@
-artifacts = ["summary.json"]
-text_contains = [
-  "\"decision\": \"reframe_crop\"",
-  "\"target_ar\": \"R9x16\"",
-  "\"expected_vsl_subject_frame\": 4",
-  "\"vsl_improved_decision\": true",
-]

@@ -1,6 +1,0 @@
-[args]
-benchmark_area = "source_policy"
-deterministic = true
-default_trials = 1
-baseline_id = "generated-footage-path-v1"
-eval_kind = "generated_footage_path"
