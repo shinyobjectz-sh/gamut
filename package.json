@@ -1,0 +1,7 @@
+{
+  "name": "@work.books/gamut",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Gamut composition substrate — umbrella workspace marker. Sub-packages live in ./runtime, ./cli, ./hyperframes.",
+  "type": "module"
+}
