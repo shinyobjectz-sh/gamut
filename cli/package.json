@@ -1,10 +1,10 @@
 {
   "name": "@work.books/gamut-cli",
   "version": "0.0.0",
-  "description": "cw — imperative editing CLI for gamut compositions. init / inspect / lint / preview + (later) trim / split / cut / concat / move / verify / render.",
+  "description": "gamut — imperative editing CLI for gamut compositions. init / inspect / lint / preview + (later) trim / split / cut / concat / move / verify / render.",
   "type": "module",
   "bin": {
-    "cw": "./bin/cw.mjs"
+    "gamut": "./bin/gamut.mjs"
   },
   "main": "./src/index.mjs",
   "scripts": {

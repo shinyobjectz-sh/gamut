@@ -1,6 +1,6 @@
 # __NAME__
 
-A gamut composition. Open `gamut.html` in any modern browser, or run `cw preview gamut.html` for a dev server with reloads.
+A gamut composition. Open `gamut.html` in any modern browser, or run `gamut preview gamut.html` for a dev server with reloads.
 
 ## Structure
 
@@ -11,8 +11,8 @@ A gamut composition. Open `gamut.html` in any modern browser, or run `cw preview
 
 ## Iterate
 
-- `cw inspect gamut.html` — resolved timeline summary.
-- `cw lint gamut.html` — structural checks (missing fields, dangling refs, schedule overflow).
-- `cw preview gamut.html` — live preview.
+- `gamut inspect gamut.html` — resolved timeline summary.
+- `gamut lint gamut.html` — structural checks (missing fields, dangling refs, schedule overflow).
+- `gamut preview gamut.html` — live preview.
 
 Every animation lives in scene HTML. The XML carries schedule + composition only.

@@ -1,4 +1,4 @@
-// cw lint <file.html> — structural validation.
+// gamut lint <file.html> — structural validation.
 //
 // Reports every finding it can find (does not stop at the first error).
 // Exit code: 0 if no errors, 1 if any errors. Warnings never fail.
@@ -12,7 +12,7 @@ import { lintDocument, summariseFindings } from "@work.books/gamut-runtime/lint"
 export async function lint(args) {
   const file = args[0];
   if (!file) {
-    console.error("cw lint: missing file argument");
+    console.error("gamut lint: missing file argument");
     return 1;
   }
   const abs = resolve(process.cwd(), file);
@@ -20,7 +20,7 @@ export async function lint(args) {
   try {
     html = await readFile(abs, "utf8");
   } catch (e) {
-    console.error(`cw lint: cannot read ${abs}: ${e.message}`);
+    console.error(`gamut lint: cannot read ${abs}: ${e.message}`);
     return 1;
   }
 
@@ -28,7 +28,7 @@ export async function lint(args) {
   try {
     doc = parseDocument(html);
   } catch (e) {
-    console.error(`cw lint: parse failed`);
+    console.error(`gamut lint: parse failed`);
     console.error(`  ${e.message}`);
     return 1;
   }

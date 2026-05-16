@@ -1,4 +1,4 @@
-// cw init [name] — scaffold a new gamut composition directory.
+// gamut init [name] — scaffold a new gamut composition directory.
 //
 // Copies templates/default into <cwd>/<name>/, substitutes __NAME__
 // placeholders, creates empty assets/ and scenes/ subdirectories.
@@ -15,20 +15,20 @@ export async function init(args) {
   const name = sanitiseName(args[0]) ?? "gamut-composition";
   const target = resolve(process.cwd(), name);
   if (existsSync(target)) {
-    console.error(`cw init: '${name}' already exists at ${target}`);
+    console.error(`gamut init: '${name}' already exists at ${target}`);
     return 1;
   }
   await mkdir(target, { recursive: true });
   await mkdir(join(target, "assets"), { recursive: true });
   await mkdir(join(target, "scenes"), { recursive: true });
   await copyTemplate(TEMPLATE_DIR, target, name);
-  console.log(`cw init: created ${name}/`);
+  console.log(`gamut init: created ${name}/`);
   console.log("  - gamut.html   the composition");
   console.log("  - styles.css   visual identity (yours to edit)");
   console.log("  - assets/      drop media here");
   console.log("  - scenes/      external scene .html files (optional — scenes can stay inline)");
   console.log("");
-  console.log(`Next: cd ${name} && cw preview gamut.html`);
+  console.log(`Next: cd ${name} && gamut preview gamut.html`);
   return 0;
 }
 

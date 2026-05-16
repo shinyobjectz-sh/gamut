@@ -1,7 +1,7 @@
 export async function help() {
-  console.log(`cw — gamut composition CLI
+  console.log(`gamut — composition CLI
 
-Usage: cw <verb> [args]
+Usage: gamut <verb> [args]
 
 Read-only:
   init [name]              Scaffold a fresh composition directory.

@@ -1,4 +1,4 @@
-// cw inspect <file.html> — pretty-print the resolved timeline.
+// gamut inspect <file.html> — pretty-print the resolved timeline.
 
 import "../dom.mjs";
 import { readFile } from "node:fs/promises";
@@ -9,7 +9,7 @@ import { resolveTimeline } from "@work.books/gamut-runtime/timeline";
 export async function inspect(args) {
   const file = args[0];
   if (!file) {
-    console.error("cw inspect: missing file argument");
+    console.error("gamut inspect: missing file argument");
     return 1;
   }
   const abs = resolve(process.cwd(), file);
@@ -17,7 +17,7 @@ export async function inspect(args) {
   try {
     html = await readFile(abs, "utf8");
   } catch (e) {
-    console.error(`cw inspect: cannot read ${abs}: ${e.message}`);
+    console.error(`gamut inspect: cannot read ${abs}: ${e.message}`);
     return 1;
   }
 
@@ -25,7 +25,7 @@ export async function inspect(args) {
   try {
     doc = parseDocument(html);
   } catch (e) {
-    console.error(`cw inspect: parse failed: ${e.message}`);
+    console.error(`gamut inspect: parse failed: ${e.message}`);
     return 1;
   }
 
@@ -33,7 +33,7 @@ export async function inspect(args) {
   try {
     resolved = resolveTimeline(doc);
   } catch (e) {
-    console.error(`cw inspect: resolve failed: ${e.message}`);
+    console.error(`gamut inspect: resolve failed: ${e.message}`);
     return 1;
   }
 

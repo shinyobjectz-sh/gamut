@@ -1,4 +1,4 @@
-// cw preview <file.html> — open the composition in a local Vite dev
+// gamut preview <file.html> — open the composition in a local Vite dev
 // server using Vite's Node API so we don't need to write a temp
 // config file (which would hit module-resolution problems when the
 // comp lives outside the workspace).
@@ -12,12 +12,12 @@ const here = dirname(fileURLToPath(import.meta.url));
 export async function preview(args) {
   const file = args[0];
   if (!file) {
-    console.error("cw preview: missing file argument (e.g. `cw preview gamut.html`)");
+    console.error("gamut preview: missing file argument (e.g. `gamut preview gamut.html`)");
     return 1;
   }
   const abs = resolve(process.cwd(), file);
   if (!existsSync(abs)) {
-    console.error(`cw preview: file not found: ${abs}`);
+    console.error(`gamut preview: file not found: ${abs}`);
     return 1;
   }
   const compDir = dirname(abs);
@@ -32,7 +32,7 @@ export async function preview(args) {
   try {
     ({ createServer } = await import("vite"));
   } catch (e) {
-    console.error("cw preview: vite is not installed. Run `bun install` at the workspace root.");
+    console.error("gamut preview: vite is not installed. Run `bun install` at the workspace root.");
     return 1;
   }
 
@@ -58,7 +58,7 @@ export async function preview(args) {
   });
   await server.listen();
   const url = `http://localhost:${server.config.server.port}/${compFile}`;
-  console.log(`cw preview: ${url}`);
+  console.log(`gamut preview: ${url}`);
   console.log(`            (Ctrl-C to stop)`);
 
   return new Promise((resolveFn) => {

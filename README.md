@@ -4,7 +4,7 @@ A clean-room composition substrate for agent-authored video. Two groups under on
 
 - **`runtime/`** (`@work.books/gamut-runtime`) — HTML Web Components that schedule and composite a video timeline. Authors write a single `.html` file with `<gm-doc>` / `<gm-timeline>` / `<gm-track>` / `<gm-clip>` / `<gm-scene>` / `<gm-audio>` / `<gm-shader>` / `<gm-adjustment>` / `<gm-include>` elements. Animation lives inside `<gm-scene>` via the agent's HTML/CSS/JS (GSAP or anything else). The runtime registers the custom-element family with the browser; the DOM is the IR.
 
-- **`cli/`** (`@work.books/gamut-cli`, binary `cw`) — Imperative editing operations the agent can use without touching the composition HTML: `cw trim`, `cw split`, `cw cut`, `cw concat`, `cw move`, `cw inspect`, `cw lint`, `cw verify`, `cw preview`, `cw transcribe`, `cw render`.
+- **`cli/`** (`@work.books/gamut-cli`, binary `gamut`) — Imperative editing operations the agent can use without touching the composition HTML: `gamut trim`, `gamut split`, `gamut cut`, `gamut concat`, `gamut move`, `gamut inspect`, `gamut lint`, `gamut verify`, `gamut preview`, `gamut transcribe`, `gamut render`.
 
 - **`hyperframes/`** (`@work.books/gamut-hyperframes`) — Vendored HyperFrames authoring docs + a tiny scene-side helper (`onReady`, canvas constants) for scripts inside `<gm-scene>`.
 
