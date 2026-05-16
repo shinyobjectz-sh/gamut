@@ -32,9 +32,15 @@ Editing (mutates the <gm-*> element tree; head/styles/scripts preserved):
                            End-to-end concatenate multiple comps. Assets +
                            compositions dedup by id. Tracks merge by id.
 
-(Future, tracked in beads under wb-4nlm:
-  transcribe               whisper wrapper
-  render                   render to MP4)
+Output:
+  render <file.html> -o <out.mp4> [--scale <n>] [--headed]
+                           Render the composition to an MP4 via headless
+                           Chromium + ffmpeg. Frame-by-frame deterministic
+                           via Playwright's fake clock. Audio is silent in v0
+                           (filed under wb-4nlm).
+
+(Future:
+  transcribe               whisper wrapper)
 
 Each composition is a single .html file with <gm-*> custom elements.
 See packages/gamut/README.md for the format overview.`);
