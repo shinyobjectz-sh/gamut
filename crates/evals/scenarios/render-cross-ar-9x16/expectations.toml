@@ -1,0 +1,6 @@
+artifacts = ["headless-render-report.json", "render.webm", "render-poster.png"]
+text_contains = [
+  "\"pass\": true",
+  "\"probed_duration_ms\": 1000",
+  "\"backend\": \"playwright-chromium\"",
+]

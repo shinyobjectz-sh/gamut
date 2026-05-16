@@ -1,0 +1,8 @@
+artifacts = ["summary.json"]
+text_contains = [
+  "\"decision\": \"generated_footage_path\"",
+  "\"path_kind\": \"generated\"",
+  "\"clip_scene_count\": 0",
+  "\"generated_scene_count\": 2",
+  "\"passed\": true",
+]

@@ -1,0 +1,14 @@
+[args]
+benchmark_area = "render"
+deterministic = true
+default_trials = 1
+baseline_id = "cw-xml-footage-analysis-creative-qa-v1"
+render_backend = "browser-headless"
+fixture_xml = "cw-xml-footage-analysis-creative-qa"
+fixture_cwtest = "cw-xml-footage-analysis-creative-qa"
+dest_format = "webm"
+width = 640
+height = 360
+fps = 10
+poster_artifact = "render-poster.png"
+judge_artifact = "cw-xml-test-report.json"

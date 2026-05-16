@@ -1,0 +1,29 @@
+artifacts = [
+    "draft.json",
+    "wireframe.json",
+    "summary.json",
+    "observability.json",
+]
+
+text_contains = [
+    '"motion_md_present": true',
+    '"name": "Swiss Pulse Product Launch"',
+    '"style_named": "swiss_pulse"',
+    '"transition_default": "match_cut"',
+    '"caption_position": "lower_third"',
+    '"scene_count": 3',
+    '"MatchCut": 2',
+    '"motion_intent_count": 3',
+    '"motion_intent_coverage": 1.0',
+    '"caption_overlay_count": 1',
+    '"caption_lower_third": 1',
+    '"motion_md_present_but_not_materialized": false',
+    '"no_scene_motion_intents": false',
+    '"no_caption_overlays": false',
+    '"motion_intent": "swiss_pulse:medium"',
+]
+
+text_lacks = [
+    "motion parse failed",
+    "BuildError",
+]

@@ -1,0 +1,6 @@
+[args]
+benchmark_area = "vsl"
+deterministic = true
+default_trials = 1
+baseline_id = "vsl-segmentation-preservation-proof-v1"
+eval_kind = "vsl_segmentation_preservation"

@@ -1,0 +1,92 @@
+profile = "stock-agent"
+
+[[aspect]]
+id = "landscape"
+aspect = "16:9"
+width = 640
+height = 360
+
+[timeline]
+duration_frames = 270
+sequences = 1
+scenes = 3
+shots = 3
+clips = 3
+layers = 6
+constraints = 6
+animations = 6
+transitions = 6
+
+[render]
+require_pass = true
+min_size_bytes = 1000
+probed_duration_ms = 8999
+
+[[shot]]
+id = "cafe-hook"
+composition = "rule-of-thirds-subject"
+duration_frames = 90
+min_clips = 1
+min_layers = 2
+constraints = ["safe-area", "negative-space"]
+
+[[shot]]
+id = "speaker-proof"
+composition = "centered-title"
+duration_frames = 90
+min_clips = 1
+min_layers = 2
+constraints = ["safe-area", "preserve-saliency"]
+
+[[shot]]
+id = "room-context"
+composition = "lower-third-caption"
+duration_frames = 90
+min_clips = 1
+min_layers = 2
+constraints = ["safe-area", "avoid-ocr"]
+
+[[frame]]
+at = "45f"
+require_rendered = true
+min_contrast = 0.01
+max_busyness = 0.90
+
+[[frame]]
+at = "135f"
+require_rendered = true
+min_contrast = 0.01
+max_busyness = 0.90
+
+[[frame]]
+at = "225f"
+require_rendered = true
+min_contrast = 0.01
+max_busyness = 0.90
+
+[[box]]
+at = "45f"
+target = "hook-title"
+required_visible = true
+text_not_clipped = true
+min_contrast = 1.2
+safe_area = "title"
+max_overlap = 0.20
+
+[[box]]
+at = "135f"
+target = "speaker-title"
+required_visible = true
+text_not_clipped = true
+min_contrast = 1.2
+safe_area = "action"
+max_overlap = 0.20
+
+[[box]]
+at = "225f"
+target = "room-title"
+required_visible = true
+text_not_clipped = true
+min_contrast = 1.2
+safe_area = "title"
+max_overlap = 0.20

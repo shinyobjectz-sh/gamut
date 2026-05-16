@@ -1,0 +1,68 @@
+# Planning-surface evals.
+#
+# Verifies the agent commits a plan up front for non-trivial work
+# and ticks steps off as it goes. Visible in the running app's
+# Tasks panel — open the panel before running these and watch the
+# checklist appear.
+#
+#   cargo run --example cw_eval_agent -- \
+#     --scenarios evals/scenarios_planning.toml
+
+# ── 1. Plans are created for multi-step work ──────────────────
+
+[[scenario]]
+name      = "plans_for_multi_step_work"
+prompt    = """
+Build a 12-second video: scene 1 is a red background with the word \
+"Stop" centered, scene 2 is a green background with "Go" centered, \
+scene 3 is a blue background with "Wait" centered. Each scene 4 \
+seconds. Use motion graphics (no stock footage)."""
+timeout_s = 90
+reset     = true
+predicates = [
+    { tool_name_seen        = "plan_create" },
+    { tool_call_count_at_least = { name = "plan_step_done", at_least = 1 } },
+    { tool_name_seen        = "set_composition" },
+    { composition_contains  = "Stop" },
+    { composition_contains  = "Go" },
+    { composition_contains  = "Wait" },
+    { composition_contains_count = { needle = "data-start=", at_least = 3 } },
+]
+
+# ── 2. No plan needed for trivial requests ────────────────────
+
+[[scenario]]
+name      = "no_plan_for_trivial_request"
+prompt    = "What aspect ratios do you support?"
+timeout_s = 20
+reset     = true
+predicates = [
+    { tool_calls_exactly  = 0 },
+    { text_len_at_least   = 10 },
+]
+
+# ── 3. Plan is well-formed (≤ 6 steps, all imperative) ────────
+#
+# Soft predicate — we can't easily assert the *quality* of step
+# titles without an LLM judge. What we CAN assert is that the
+# agent didn't blow past the 6-step soft cap and that
+# plan_step_done was called at least as many times as plan_create
+# was called (i.e. they actually used the plan).
+
+[[scenario]]
+name      = "plan_is_followed_through"
+prompt    = """
+Make a 10-second motion graphic countdown from 5 to 1 ending on \
+"GO!" — five separate scenes, 2 seconds each, big bold numbers \
+on a different background color per scene."""
+timeout_s = 120
+reset     = true
+predicates = [
+    { tool_name_seen        = "plan_create" },
+    # If the agent made a plan, it should follow it. At least one
+    # step closure proves the loop actually engages with the plan
+    # rather than treating it as decoration.
+    { tool_call_count_at_least = { name = "plan_step_done", at_least = 1 } },
+    { composition_contains  = "GO" },
+    { composition_contains_count = { needle = "data-start=", at_least = 5 } },
+]

@@ -1,0 +1,19 @@
+[args]
+eval_kind = "phase2_gate"
+default_run_enabled = false
+benchmark_enabled = false
+benchmark_area = "phase2_ui_export"
+capability = "production app UI export coverage"
+claim = "All app UI export flows are covered beyond browser-headless rendering."
+required_evidence = [
+  "A successful Tauri/WebCodecs UI export report and saved video.",
+  "A cancellation-flow report.",
+  "An export error-handling report.",
+  "A judgeable artifact or screenshot proving the app UI export path, not only browser-headless rendering.",
+]
+required_paths = [
+  "packages/gamut/crates/evals/corpus/phase2/ui-exports/success-report.json",
+  "packages/gamut/crates/evals/corpus/phase2/ui-exports/success-render.webm",
+  "packages/gamut/crates/evals/corpus/phase2/ui-exports/cancel-report.json",
+  "packages/gamut/crates/evals/corpus/phase2/ui-exports/error-report.json",
+]

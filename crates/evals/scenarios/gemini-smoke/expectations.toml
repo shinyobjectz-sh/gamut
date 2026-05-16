@@ -1,0 +1,2 @@
+artifacts = ["placeholder.json"]
+text_contains = ["pipeline-stub"]

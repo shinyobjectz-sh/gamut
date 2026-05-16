@@ -1,0 +1,6 @@
+[args]
+benchmark_area = "source_policy"
+deterministic = true
+default_trials = 1
+baseline_id = "found-footage-path-v1"
+eval_kind = "found_footage_path"

@@ -1,0 +1,17 @@
+[args]
+eval_kind = "phase2_gate"
+default_run_enabled = false
+benchmark_enabled = false
+benchmark_area = "phase2_real_video"
+capability = "arbitrary real-video generalization"
+claim = "Gamut works reliably on arbitrary real videos rather than only controlled fixtures."
+manifest_path = "packages/gamut/crates/evals/corpus/phase2/real-videos/manifest.json"
+min_manifest_clip_count = 12
+required_evidence = [
+  "At least 12 real video clips spanning people, products, screens, handheld motion, low light, bright outdoor, vertical, landscape, and square-ish sources.",
+  "A manifest with source/license/hash metadata for every clip.",
+  "A judged benchmark that renders or grades Gamut decisions over this corpus with repeated trials.",
+]
+required_paths = [
+  "packages/gamut/crates/evals/corpus/phase2/real-videos/manifest.json",
+]

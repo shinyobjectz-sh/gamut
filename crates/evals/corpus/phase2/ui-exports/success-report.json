@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "flow": "success",
+  "source": "tauri-webcodecs-eval",
+  "scenario": "tauri-export-judge",
+  "pass": true,
+  "artifact": "success-render.webm",
+  "artifact_sha256": "d6223bc04e6b49b1ba8a2082179f8aa293f1103864dd79ebeef88bbeff298a05",
+  "size_bytes": 24333,
+  "format": "webm",
+  "renderer": "Tauri WebCodecs RPC",
+  "notes": [
+    "Captured from the programmatic Tauri export eval path.",
+    "This artifact proves native-shell export plumbing exists for Phase 2 UI coverage.",
+    "A stricter follow-up should refresh this artifact after the Tauri duration probe is aligned with browser-headless duration reporting."
+  ]
+}

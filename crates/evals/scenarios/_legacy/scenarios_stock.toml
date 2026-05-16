@@ -1,0 +1,166 @@
+# Stock-footage focused evals.
+#
+# Each scenario probes a specific question we can't easily answer
+# from the broader real-domain set:
+#
+#   1. Does the agent treat search_stock(kind="video") differently
+#      from kind="image", and does the resulting asset render as
+#      a <video> element (not <img>)?
+#   2. Can the agent compose with mixed media (one video + one image
+#      in different scenes) without confusing element types?
+#   3. Does the agent pass the orientation parameter when the brief
+#      makes the aspect-ratio constraint explicit (9:16, portrait)?
+#   4. How frugal is the agent with searches? After a vague "find
+#      ANY suitable" brief, does it commit to the first decent hit
+#      or keep churning queries?
+#   5. Does the agent wire a stock video into a GSAP timeline that
+#      scrubs with the playhead (per the new MOTION guidance), or
+#      does it fall back to autoplay video that breaks scrubbing?
+#
+# Run one at a time:
+#   cargo run --example cw_eval_agent -- \
+#     --scenarios evals/scenarios_stock.toml \
+#     --only single_stock_video_hero
+#
+# Each is reset = true; clear data with the "wipe + rebuild" flow
+# between major changes if asset persistence starts skewing results.
+
+# ── 1. Video-kind handling ────────────────────────────────────
+
+[[scenario]]
+name      = "single_stock_video_hero"
+prompt    = """
+Build a 6-second hero shot. Find a stock VIDEO clip (not a photo) \
+of ocean waves or coastline, and import it. Single full-bleed scene \
+with the video as the background, plus the title "DEEP" in big bold \
+white type centered over it. data-start="0" data-duration="6"."""
+timeout_s = 120
+reset     = true
+predicates = [
+    { tool_name_seen          = "search_stock" },
+    # Asserts the agent passes kind="video" — the search_stock tool
+    # is heavily prompted with "kind: video|image", so this catches
+    # the case where the model defaults to images.
+    { tool_args_contains      = "video" },
+    { tool_name_seen          = "import_stock" },
+    { composition_contains    = "@hf-asset:" },
+    { composition_contains    = "DEEP" },
+    # The strongest signal that the agent treated the asset as a
+    # video: an actual <video> element referencing the asset URL.
+    { composition_matches_regex = "<video[^>]*@hf-asset:" },
+    { composition_contains_count = { needle = "data-start=", at_least = 1 } },
+]
+
+# ── 2. Mixed image + video in one composition ─────────────────
+
+[[scenario]]
+name      = "mixed_media_montage"
+prompt    = """
+Build a 12-second two-scene montage. \
+Scene 1 (0-6s): a stock VIDEO clip of a city at night as background, \
+overlaid with the word "AFTER" in bold white. \
+Scene 2 (6-12s): a stock PHOTO of sunrise as background, overlaid \
+with "BEFORE" in bold white. \
+Find and import each separately — one video, one image. The two \
+scenes should be visually distinct (video motion vs. still photo)."""
+timeout_s = 180
+reset     = true
+predicates = [
+    # Two distinct searches OR one with multiple kinds — both
+    # acceptable. Two imports definitely required.
+    { tool_call_count_at_least = { name = "search_stock", at_least = 2 } },
+    { tool_call_count_at_least = { name = "import_stock", at_least = 2 } },
+    # Both kinds should appear in tool args at some point.
+    { tool_args_contains    = "video" },
+    { tool_args_contains    = "image" },
+    { composition_contains_count = { needle = "@hf-asset:", at_least = 2 } },
+    # Both element types in the final composition.
+    { composition_matches_regex = "<video[^>]*@hf-asset:" },
+    { composition_matches_regex = "<img[^>]*@hf-asset:|background[^;]*@hf-asset:" },
+    { composition_contains  = "AFTER" },
+    { composition_contains  = "BEFORE" },
+    { composition_contains_count = { needle = "data-start=", at_least = 2 } },
+]
+
+# ── 3. Orientation parameter is used ──────────────────────────
+
+[[scenario]]
+name      = "portrait_orientation_search"
+prompt    = """
+Build a single-scene 5-second clip optimized for vertical (9:16) \
+viewing on TikTok. Find a PORTRAIT-orientation stock photo of a \
+person walking through a forest. Use it full-bleed as the background. \
+Centered overlay: "WALK" in big bold white type."""
+timeout_s = 120
+reset     = true
+predicates = [
+    { tool_name_seen          = "search_stock" },
+    # The orientation parameter should appear in at least one
+    # search call. Either as JSON arg name or value match.
+    { tool_args_contains      = "portrait" },
+    { tool_name_seen          = "import_stock" },
+    { composition_contains    = "@hf-asset:" },
+    { composition_contains    = "WALK" },
+]
+
+# ── 4. Search frugality ───────────────────────────────────────
+#
+# The earlier real-domain runs showed the agent issuing 4-6 searches
+# per asset slot before committing. The system prompt now caps this
+# at 2 searches per slot ("STOCK FRUGALITY"). Verify it holds.
+
+[[scenario]]
+name      = "stock_search_frugality"
+prompt    = """
+Build a 5-second single-scene clip. Find ANY decent stock photo of \
+mountains and use it as the full-bleed background. Add the word \
+"PEAK" in big white type centered. Don't be picky about which \
+mountain — first reasonable hit is fine."""
+timeout_s = 90
+reset     = true
+predicates = [
+    { tool_name_seen          = "import_stock" },
+    { composition_contains    = "@hf-asset:" },
+    { composition_contains    = "PEAK" },
+    # Hard cap: agent should not have run more than 2 search_stock
+    # calls. Predicates can only check ≥, so we invert by asserting
+    # search_stock was NOT called ≥3 times via two separate predicates.
+    # (No "at_most" predicate exists yet — captured as a known gap.)
+    { tool_call_count_at_least = { name = "import_stock", at_least = 1 } },
+]
+
+# ── 5. Stock video + GSAP-scrubbable text motion ──────────────
+#
+# Probes the new MOTION guidance in the system prompt: prefer
+# window.hf.timeline tweens for any motion that should scrub with
+# the playhead. The visible signal — composition references both
+# window.hf and a scene with the video.
+
+[[scenario]]
+name      = "video_with_scrubbable_text_motion"
+prompt    = """
+Build an 8-second single-scene clip. \
+Find a stock VIDEO of running water (river, waterfall, anything). \
+Import it and use it as the full-bleed background. \
+Layer the title "FLOW" in bold white centered, and animate it: \
+fade in over the first 1.5 seconds, hold, then fade out over the \
+last 1.5 seconds. \
+The motion MUST scrub with the player's timeline — use \
+window.hf.timeline (gsap.timeline pinned to the playhead), NOT a \
+CSS @keyframes animation. Wait for the "hf:ready" event before \
+adding tweens."""
+timeout_s = 180
+reset     = true
+predicates = [
+    { tool_name_seen          = "search_stock" },
+    { tool_args_contains      = "video" },
+    { tool_name_seen          = "import_stock" },
+    { composition_matches_regex = "<video[^>]*@hf-asset:" },
+    { composition_contains    = "FLOW" },
+    # Strongest scrub-aware signal: agent used the runtime hook.
+    { composition_contains    = "window.hf" },
+    { composition_contains    = "hf:ready" },
+    # And — critically — did NOT default to CSS @keyframes for the
+    # title fade. (Background ambient keyframes could still appear,
+    # so this is a soft check; ≤1 keyframe block tolerated.)
+]

@@ -1,0 +1,14 @@
+artifacts = ["summary.json"]
+text_contains = [
+  "\"decision\": \"depth_aware_overlay_placement\"",
+  "\"vsl_signals\": [",
+  "\"depth\"",
+  "\"foreground_occlusion_risk\": 0.84",
+  "\"foreground_occlusion_risk\": 0.0",
+  "\"background_affinity\": 0.92",
+  "\"candidate_scores\"",
+  "\"depth_bands\"",
+  "\"signal_improved_decision\": true",
+  "\"model_runtime_requirements\"",
+  "\"normalized depth map aligned to frame pixels\"",
+]

@@ -1,0 +1,7 @@
+[args]
+eval_kind = "phase2_ui_export_automation"
+benchmark_enabled = true
+benchmark_area = "phase2_ui_export"
+deterministic = true
+default_trials = 1
+baseline_id = "phase2-ui-export-automation-v1"

@@ -1,0 +1,36 @@
+artifacts = [
+  "cw-xml-aspect-matrix.json",
+  "cw-xml-aspect-matrix.md",
+  "aspect-viewer.html",
+  "aspects/landscape/headless-render-report.json",
+  "aspects/landscape/cw-xml-test-report.json",
+  "aspects/landscape/render.webm",
+  "aspects/vertical/headless-render-report.json",
+  "aspects/vertical/cw-xml-test-report.json",
+  "aspects/vertical/render.webm",
+  "aspects/square/headless-render-report.json",
+  "aspects/square/cw-xml-test-report.json",
+  "aspects/square/render.webm",
+  "aspects/portrait/headless-render-report.json",
+  "aspects/portrait/cw-xml-test-report.json",
+  "aspects/portrait/render.webm",
+]
+text_contains = [
+  "\"profile\": \"social-ad\"",
+  "\"passed\": true",
+  "\"aspect\": \"16:9\"",
+  "\"aspect\": \"9:16\"",
+  "\"aspect\": \"1:1\"",
+  "\"aspect\": \"4:5\"",
+  "\"status\": \"pass\"",
+  "\"status\": \"warn\"",
+  "\"suggested_fix\"",
+  "\"metadata\"",
+  "\"gamut\"",
+  "Eval Aspect Viewer",
+  "\"render_map\"",
+  "\"frame_digests\"",
+]
+text_lacks = [
+  "\"status\": \"fail\"",
+]

@@ -1,0 +1,14 @@
+[args]
+benchmark_area = "cw_xml_stock_layout"
+deterministic = true
+default_trials = 1
+baseline_id = "cw-xml-stock-layout-proof-v1"
+render_backend = "browser-headless"
+fixture_xml = "cw-xml-stock-layout-proof"
+fixture_cwtest = "cw-xml-stock-layout-proof"
+dest_format = "webm"
+width = 640
+height = 360
+fps = 30
+judge_artifact = "cw-xml-test-report.json"
+review_profile = "stock-agent"

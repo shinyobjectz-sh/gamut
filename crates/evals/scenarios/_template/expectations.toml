@@ -1,0 +1,40 @@
+# Expectations on the scenario's output.
+#
+# Surface scenarios use only the `text_*` and `tool_*` fields below.
+# Pipeline scenarios add `artifacts = [...]` (every entry must exist
+# under runs/<scenario-id>/ after the run). Vision scenarios add a
+# rubric.md alongside this file (no entry required here for vision —
+# the rubric speaks for itself).
+
+# Files the run must produce, relative to runs/<scenario-id>/.
+# Pipeline scenarios always have at least one entry here.
+artifacts = [
+    # "draft.json",
+    # "wireframe.json",
+    # "render.mp4",
+]
+
+# String predicates over JSON / text artifacts. The runner reads each
+# artifact as text and asserts every entry appears at least once.
+text_contains = [
+    # "\"all_passed\":true",
+]
+
+# Negative string predicates — fail if any of these appear.
+text_lacks = [
+    # "fal transport not yet wired",
+]
+
+# When driving via MCP, every entry must appear in the call log.
+tool_name_seen = [
+    # "compose_draft_build",
+    # "compose_draft_evaluate",
+]
+
+# Composition predicates (forwarded to Composition.Get after the run).
+# Useful for scenarios that drive the agent and then check what
+# actually landed in the renderer's composition state.
+composition_contains = [
+    # "<wb-doc",
+]
+# composition_revision_at_least = 1

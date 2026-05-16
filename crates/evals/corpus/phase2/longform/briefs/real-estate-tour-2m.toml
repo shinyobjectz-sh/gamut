@@ -1,0 +1,6 @@
+duration_ms = 135000
+platform = "youtube"
+intent = "Real estate walkthrough showing exterior, key rooms, details, and contact CTA"
+pacing = "slow"
+scene_count = 10
+aspect_ratios = ["16x9", "9x16"]

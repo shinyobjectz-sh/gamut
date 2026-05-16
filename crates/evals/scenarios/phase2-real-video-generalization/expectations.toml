@@ -1,0 +1,8 @@
+artifacts = ["phase2-gate-report.json"]
+text_contains = [
+  "\"phase\": \"phase2\"",
+  "\"status\": \"ready\"",
+  "real-video generalization",
+  "\"manifest_clip_count\"",
+  "\"actual_clip_count\": 12",
+]

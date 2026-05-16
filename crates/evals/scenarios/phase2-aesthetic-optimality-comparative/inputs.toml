@@ -1,0 +1,16 @@
+[args]
+eval_kind = "phase2_gate"
+default_run_enabled = false
+benchmark_enabled = false
+benchmark_area = "phase2_aesthetic"
+capability = "comparative aesthetic optimality"
+claim = "Gamut edits are aesthetically strong relative to alternatives, not only acceptable against narrow rubrics."
+required_evidence = [
+  "Candidate edit pairs or ranked variants for the same brief/assets.",
+  "A comparative judge rubric that selects the stronger edit and explains why.",
+  "Repeated trials showing Gamut's chosen edit beats baseline or random variants.",
+]
+required_paths = [
+  "packages/gamut/crates/evals/corpus/phase2/aesthetic-pairs/manifest.json",
+  "packages/gamut/crates/evals/corpus/phase2/aesthetic-pairs/comparative-rubric.md",
+]

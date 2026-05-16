@@ -1,0 +1,10 @@
+[args]
+eval_kind = "long_form_raw_footage"
+source_path = "~/Movies/eval-long-form.mov"
+expected_duration_seconds = 2687.925
+benchmark_enabled = true
+benchmark_area = "long_form_raw_footage"
+deterministic = true
+default_trials = 1
+baseline_id = "long-form-raw-footage-v1"
+judge_artifact = "judge-summary.json"

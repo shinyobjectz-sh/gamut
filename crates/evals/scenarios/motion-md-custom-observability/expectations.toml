@@ -1,0 +1,29 @@
+artifacts = [
+    "draft.json",
+    "wireframe.json",
+    "summary.json",
+    "observability.json",
+]
+
+text_contains = [
+    '"motion_md_present": true',
+    '"name": "Custom Founder Story"',
+    '"style_named": "custom"',
+    '"style_custom_reason": "founder-led product narrative needs warmer documentary pacing than the canonical eight"',
+    '"transition_default": "j_cut"',
+    '"caption_position": "lower_third"',
+    '"JCut": 2',
+    '"motion_intent_count": 3',
+    '"motion_intent_coverage": 1.0',
+    '"caption_overlay_count": 1',
+    '"caption_lower_third": 1',
+    '"motion_md_present_but_not_materialized": false',
+    '"no_scene_motion_intents": false',
+    '"no_caption_overlays": false',
+    '"motion_intent": "custom:slow"',
+]
+
+text_lacks = [
+    "motion parse failed",
+    "BuildError",
+]

@@ -1,0 +1,28 @@
+[package]
+name        = "gamut"
+version     = "0.1.0"
+edition     = "2021"
+description = "Unified Gamut facade for ColorWave VSL understanding, compose queries, draft planning, motion guidance, and gen-provider policy."
+license     = "Apache-2.0"
+
+[lib]
+name = "gamut"
+path = "src/lib.rs"
+
+[dependencies]
+colorwave-compose = { path = "crates/compose" }
+colorwave-draft   = { path = "crates/draft" }
+colorwave-motion  = { path = "crates/motion" }
+cw-xml = { path = "crates/cw-xml" }
+vsl               = { path = "crates/vsl", optional = true }
+
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow     = "1"
+
+[features]
+default = []
+native-vsl = ["dep:vsl"]
+
+[dev-dependencies]
+tempfile = "3"

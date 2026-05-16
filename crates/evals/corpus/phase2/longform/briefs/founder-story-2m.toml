@@ -1,0 +1,6 @@
+duration_ms = 120000
+platform = "youtube"
+intent = "Founder story with product proof and a clear trial CTA"
+pacing = "medium"
+scene_count = 9
+aspect_ratios = ["16x9", "9x16"]

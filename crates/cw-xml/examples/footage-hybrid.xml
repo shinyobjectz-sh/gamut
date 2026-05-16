@@ -1,0 +1,43 @@
+<cw-xml version="0.1" fps="30" resolution="1920x1080" aspect="16:9">
+  <assets>
+    <asset id="interview-a" kind="video" src="fixtures/interview-a.mp4" />
+    <asset id="logo" kind="image" src="fixtures/logo.png" />
+  </assets>
+
+  <analysis>
+    <transcript id="interview-transcript" asset="interview-a" src="analysis/transcript.words.json" />
+    <faces id="interview-faces" asset="interview-a" src="analysis/faces.json" />
+    <ocr id="interview-ocr" asset="interview-a" src="analysis/ocr.json" />
+  </analysis>
+
+  <exports>
+    <export id="landscape" aspect="16:9" backend="hybrid" />
+    <export id="social" aspect="9:16" backend="ffmpeg" />
+  </exports>
+
+  <sequence id="main" duration="8s">
+    <scene id="proof" duration="8s" composition="rule-of-thirds-subject">
+      <shot id="best-answer" duration="5s" composition="lower-third-caption">
+        <clip id="answer-a" asset="interview-a" in="00:04:12:08" out="00:04:17:08" sync="audio" />
+        <caption id="answer-captions" source="interview-transcript" mode="word-highlight" anchor="lower-third" safe="title" />
+        <constraint id="preserve-face" kind="preserve-segmentation" target="interview-faces" value="speaker" />
+        <constraint id="avoid-ocr" kind="avoid-ocr" target="interview-ocr" value="text" />
+        <layer id="lower-third" kind="text" role="caption" anchor="lower-third" safe="title">
+          <text>Founder explains the shift.</text>
+        </layer>
+        <animation id="lower-third-in" subject="lower-third" intent="reveal" principle="staging" direction="up" start="12f" duration="18f" />
+        <transition-in kind="fade" duration="8f" />
+        <transition-out kind="fade" duration="10f" />
+      </shot>
+
+      <shot id="brand-payoff" duration="3s" composition="centered-title">
+        <layer id="logo-mark" kind="image" role="hero" anchor="center" safe="action" />
+        <layer id="payoff-line" kind="text" role="title" anchor="center" safe="title">
+          <text>Cut from evidence.</text>
+        </layer>
+        <animation id="payoff-reveal" subject="payoff-line" intent="reveal" principle="anticipation" direction="up" start="10f" duration="24f" />
+        <transition-in kind="fade" duration="10f" />
+      </shot>
+    </scene>
+  </sequence>
+</cw-xml>

@@ -1,0 +1,9 @@
+artifacts = ["phase2-gate-report.json"]
+text_contains = [
+  "\"phase\": \"phase2\"",
+  "\"status\": \"ready\"",
+  "production app UI export coverage",
+  "\"flow\": \"success\"",
+  "\"flow\": \"cancel\"",
+  "\"flow\": \"error\"",
+]

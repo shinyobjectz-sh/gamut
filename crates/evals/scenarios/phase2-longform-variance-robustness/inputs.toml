@@ -1,0 +1,17 @@
+[args]
+eval_kind = "phase2_gate"
+default_run_enabled = false
+benchmark_enabled = false
+benchmark_area = "phase2_longform"
+capability = "long-form high-variance robustness"
+claim = "Gamut remains robust on long-form, multi-scene, high-variance creative workflows."
+required_evidence = [
+  "At least three long-form briefs with different intents and platforms.",
+  "Asset maps with mixed media, generated/found sources, captions, and overlays.",
+  "A benchmark with repeated trials and hard-failure tracking for duration, scene count, and render/export success.",
+]
+required_paths = [
+  "packages/gamut/crates/evals/corpus/phase2/longform/manifest.json",
+  "packages/gamut/crates/evals/corpus/phase2/longform/briefs",
+  "packages/gamut/crates/evals/corpus/phase2/longform/asset-maps",
+]

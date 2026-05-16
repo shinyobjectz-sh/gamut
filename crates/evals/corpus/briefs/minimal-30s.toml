@@ -1,0 +1,11 @@
+# Minimal 30-second brief — the simplest viable input that
+# exercises the build_draft heuristics. Used by the
+# `single-clip-draft` scenario and any future smoke tests that
+# need a "default" brief without provider-specific knobs.
+
+duration_ms = 30000
+platform    = "youtube"
+intent      = "Quick product highlight reel"
+pacing      = "medium"
+scene_count = 3
+aspect_ratios = ["16x9"]

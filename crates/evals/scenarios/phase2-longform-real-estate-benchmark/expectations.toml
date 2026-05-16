@@ -1,0 +1,26 @@
+artifacts = [
+  "draft.json",
+  "wireframe.json",
+  "render.mp4",
+  "export-report.json",
+  "observability.json",
+  "summary.json",
+]
+
+text_contains = [
+  "\"scenario\": \"phase2-longform-real-estate-benchmark\"",
+  "\"duration_ms\": 135000",
+  "\"scene_count\": 10",
+  "\"asset_count\": 3",
+  "\"wide-establishing\"",
+  "\"room-motion\"",
+  "\"vertical-detail\"",
+  "\"artifact\": \"render.mp4\"",
+  "\"hard_failures\": []",
+  "\"pass\": true",
+]
+
+text_lacks = [
+  "\"scenes\": []",
+  "\"rendered\": false",
+]

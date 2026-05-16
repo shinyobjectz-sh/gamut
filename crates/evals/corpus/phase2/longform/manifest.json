@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "corpus_id": "phase2-longform-v1",
+  "workflows": [
+    {
+      "id": "founder-story-2m",
+      "brief": "briefs/founder-story-2m.toml",
+      "asset_map": "asset-maps/founder-story-2m.json",
+      "target_duration_ms": 120000,
+      "expected_scene_count": 9,
+      "stressors": ["speaker narrative", "b-roll", "quote captions", "cta", "mixed aspect ratios"]
+    },
+    {
+      "id": "recipe-tutorial-3m",
+      "brief": "briefs/recipe-tutorial-3m.toml",
+      "asset_map": "asset-maps/recipe-tutorial-3m.json",
+      "target_duration_ms": 180000,
+      "expected_scene_count": 12,
+      "stressors": ["step sequence", "hands/action visibility", "ingredient captions", "longer pacing"]
+    },
+    {
+      "id": "real-estate-tour-2m",
+      "brief": "briefs/real-estate-tour-2m.toml",
+      "asset_map": "asset-maps/real-estate-tour-2m.json",
+      "target_duration_ms": 135000,
+      "expected_scene_count": 10,
+      "stressors": ["room coverage", "wide shots", "detail inserts", "map/location CTA"]
+    }
+  ],
+  "benchmark_requirements": {
+    "repeated_trials": 3,
+    "hard_failure_tracking": ["duration", "scene_count", "render_export", "caption_clipping"],
+    "judge_dimensions": ["structure", "pacing", "coverage", "watchability"]
+  }
+}

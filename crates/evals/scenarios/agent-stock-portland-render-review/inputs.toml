@@ -1,0 +1,12 @@
+[args]
+benchmark_area = "agent_stock_render_review"
+deterministic = false
+default_trials = 1
+baseline_id = "agent-stock-portland-render-review-v1"
+eval_kind = "agent_stock_render_review"
+legacy_scenario = "travel_promo_portland_agent_full_pipeline"
+dest_format = "webm"
+width = 640
+height = 360
+fps = 30
+review_profile = "stock-agent"

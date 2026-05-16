@@ -1,0 +1,26 @@
+artifacts = [
+  "draft.json",
+  "wireframe.json",
+  "render.mp4",
+  "export-report.json",
+  "observability.json",
+  "summary.json",
+]
+
+text_contains = [
+  "\"scenario\": \"phase2-longform-recipe-tutorial-benchmark\"",
+  "\"duration_ms\": 180000",
+  "\"scene_count\": 12",
+  "\"asset_count\": 3",
+  "\"prep-hands\"",
+  "\"step-action\"",
+  "\"final-detail\"",
+  "\"artifact\": \"render.mp4\"",
+  "\"hard_failures\": []",
+  "\"pass\": true",
+]
+
+text_lacks = [
+  "\"scenes\": []",
+  "\"rendered\": false",
+]

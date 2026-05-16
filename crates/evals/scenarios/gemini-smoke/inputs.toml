@@ -1,0 +1,9 @@
+# No corpus refs — the Phase 1 pipeline stub generates a placeholder
+# artifact independently. Phase 3 replaces this with real corpus
+# inputs.
+[args]
+benchmark_enabled = false
+benchmark_area = "judge"
+deterministic = true
+default_trials = 1
+baseline_id = "gemini-smoke-v1"

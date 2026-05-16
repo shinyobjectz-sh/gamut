@@ -1,0 +1,11 @@
+artifacts = ["headless-render-report.json", "render.webm", "cw-xml-test-report.json", "video-review-report.json"]
+text_contains = [
+  "\"pass\": true",
+  "\"probed_duration_ms\": 8999",
+  "\"clips\": 3",
+  "\"constraints\": 6",
+  "\"ok\": true",
+  "\"profile\": \"stock-agent\"",
+  "\"findings\": []",
+]
+text_lacks = []

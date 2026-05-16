@@ -1,0 +1,40 @@
+<!doctype html>
+<!--
+  Minimal eval-fixture composition for tauri-export-judge (Phase 4.1).
+
+  One scene, one second, static visible content on a colored
+  background. CSS @keyframes are intentionally avoided — the
+  composition runtime drives playback by toggling `.active` and
+  by `.seek()`-ing GSAP timelines, but it does NOT pause/seek
+  arbitrary CSS animations. A keyframe-only fixture would record
+  as black for most frames depending on when html2canvas snaps
+  the iframe.
+
+  Anything more elaborate belongs in a sibling fixture (one
+  expectation per scenario).
+-->
+<html>
+  <head>
+    <style>
+      html, body { margin: 0; width: 100%; height: 100%; background: #1a1f3a; color: #fafafa; font-family: system-ui, sans-serif; }
+      .scene { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; flex-direction: column; gap: 24px; }
+      .scene.active { display: flex; }
+      .title { font-size: 96px; font-weight: 800; letter-spacing: -0.02em; color: #ffffff; }
+      .subtitle { font-size: 28px; font-weight: 400; color: #b8c1ec; opacity: 0.9; }
+      .badge {
+        margin-top: 16px;
+        padding: 8px 20px;
+        background: linear-gradient(135deg, #7c5cff 0%, #ff5cb3 100%);
+        border-radius: 999px;
+        font-size: 18px; font-weight: 600;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="scene" data-start="0" data-duration="1">
+      <div class="title">colorwave</div>
+      <div class="subtitle">Minimal eval fixture · 1 second · 640×360</div>
+      <div class="badge">tauri-export-judge</div>
+    </div>
+  </body>
+</html>

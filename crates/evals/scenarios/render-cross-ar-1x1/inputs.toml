@@ -1,0 +1,13 @@
+[args]
+benchmark_area = "render"
+deterministic = true
+default_trials = 1
+baseline_id = "render-cross-ar-1x1-v1"
+render_backend = "browser-headless"
+fixture_html = "cross-ar-visual-quality"
+dest_format = "webm"
+width = 720
+height = 720
+fps = 5
+poster_artifact = "render-poster.png"
+judge_artifact = "render-poster.png"

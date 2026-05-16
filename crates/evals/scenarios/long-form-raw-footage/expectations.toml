@@ -1,0 +1,48 @@
+artifacts = [
+  "source-report.json",
+  "transcript.words.json",
+  "audio-analysis.json",
+  "speaker-turns.json",
+  "takes.json",
+  "edit-script.json",
+  "script-patch-report.json",
+  "render-16x9.mp4",
+  "render-9x16.mp4",
+  "judge-summary.json",
+  "contact-sheet.png",
+]
+
+text_contains = [
+  "\"scenario\": \"long-form-raw-footage\"",
+  "\"duration_within_tolerance\": true",
+  "\"source_duration_within_one_second\": true",
+  "\"script_monotonic\": true",
+  "\"kept_ranges_within_source\": true",
+  "\"changed_downstream_timecodes\": true",
+  "\"objective_evidence\"",
+  "\"transcript_has_timecoded_units\": true",
+  "\"silence_analysis_has_intervals\": true",
+  "\"filler_detection_has_regions\": true",
+  "\"take_selection_has_candidates\": true",
+  "\"patch_operation_count_at_least_three\": true",
+  "\"required_operations_have_reasons\": true",
+  "\"edl_has_multiple_keep_ranges\": true",
+  "\"cutaway_requests_addressable\": true",
+  "\"all_deterministic_checks_pass\": true",
+  "\"render_16x9_nonzero\": true",
+  "\"render_9x16_nonzero\": true",
+  "\"render_16x9_expected_duration\": true",
+  "\"render_9x16_expected_duration\": true",
+  "\"render_plan\"",
+  "\"source-proxy-1080p.mp4\"",
+  "\"longform_analyze_source\"",
+  "\"longform_patch_script\"",
+  "\"remove_filler\"",
+  "\"set_aspect_strategy\"",
+  "\"pass\": true",
+  "\"hard_failures\": []",
+]
+
+text_lacks = [
+  "\"pass\": false",
+]

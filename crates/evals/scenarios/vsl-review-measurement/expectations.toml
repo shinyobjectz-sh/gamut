@@ -1,0 +1,7 @@
+artifacts = ["summary.json"]
+text_contains = [
+  "\"decision\": \"review_measurement\"",
+  "\"baseline_passed\": false",
+  "\"vsl_passed\": true",
+  "\"vsl_improved_decision\": true",
+]

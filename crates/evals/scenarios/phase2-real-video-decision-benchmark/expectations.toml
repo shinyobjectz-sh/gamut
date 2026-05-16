@@ -1,0 +1,9 @@
+artifacts = ["real-video-decision-report.json"]
+text_contains = [
+  "\"phase\": \"phase2\"",
+  "\"passed\": true",
+  "\"selected_count\": 3",
+  "\"hash_verified\": true",
+  "\"source_policy\": \"use_real_clip\"",
+  "\"required_vsl_checks\"",
+]

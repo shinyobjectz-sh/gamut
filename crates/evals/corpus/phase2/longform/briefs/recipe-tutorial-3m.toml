@@ -1,0 +1,6 @@
+duration_ms = 180000
+platform = "youtube"
+intent = "Step-by-step recipe tutorial with ingredient callouts and final plating"
+pacing = "medium"
+scene_count = 12
+aspect_ratios = ["16x9", "1x1", "9x16"]

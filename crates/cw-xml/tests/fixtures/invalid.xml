@@ -1,0 +1,12 @@
+<cw-xml version="0.1" fps="30" resolution="1920x1080" aspect="16:9">
+  <sequence id="main" duration="2s">
+    <scene id="intro" duration="2s">
+      <shot id="broken" duration="2s">
+        <layer id="headline" kind="text" role="title" anchor="center" safe="title">
+          <text>Broken</text>
+        </layer>
+        <animation id="missing-subject" subject="missing" intent="reveal" duration="12f" />
+      </shot>
+    </scene>
+  </sequence>
+</cw-xml>

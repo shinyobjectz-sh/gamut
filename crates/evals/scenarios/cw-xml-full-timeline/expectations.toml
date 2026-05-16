@@ -1,0 +1,37 @@
+artifacts = [
+  "headless-render-report.json",
+  "cw-xml-test-report.json",
+  "render.webm",
+  "render-poster.png",
+]
+text_contains = [
+  "\"pass\": true",
+  "\"probed_duration_ms\": 7999",
+  "\"duration_frames\": 240",
+  "\"sequences\": 1",
+  "\"scenes\": 3",
+  "\"shots\": 3",
+  "\"clips\": 3",
+  "\"layers\": 8",
+  "\"captions\": 1",
+  "\"constraints\": 1",
+  "\"animations\": 6",
+  "\"transitions\": 6",
+  "\"open\"",
+  "\"timeline-proof\"",
+  "\"cta\"",
+  "\"hero-bed\"",
+  "\"spark-cutaway\"",
+  "\"product-focus\"",
+  "\"assertions\"",
+  "\"shot.timeline-proof.constraint.safe-area\"",
+  "\"frame_digests\"",
+  "\"gamut::compose::digest::CompositionalDigest::from_pixels\"",
+  "\"frame.48.thirds\"",
+  "\"frame.48.contrast\"",
+  "\"frame.48.busyness\"",
+  "\"frame.48.subject_prominence\"",
+]
+text_lacks = [
+  "\"pass\": false",
+]

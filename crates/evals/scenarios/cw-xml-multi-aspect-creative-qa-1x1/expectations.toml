@@ -1,0 +1,17 @@
+artifacts = [
+  "headless-render-report.json",
+  "cw-xml-test-report.json",
+  "render.webm",
+  "render-poster.png",
+]
+text_contains = [
+  "\"ok\": true",
+  "\"aspect.rendered\"",
+  "\"box.48.hook-title.visible\"",
+  "\"box.48.hook-title.not_clipped\"",
+  "\"box.48.hook-title.contrast\"",
+  "\"box.48.hook-title.safe_area\"",
+  "\"frame.48.thirds\"",
+  "\"frame_digests\"",
+  "\"render_map\"",
+]

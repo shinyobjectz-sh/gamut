@@ -1,0 +1,13 @@
+[args]
+benchmark_area = "render"
+deterministic = true
+default_trials = 1
+baseline_id = "browser-headless-export-v1"
+render_backend = "browser-headless"
+fixture_xml    = "cw-xml-render-proof"
+dest_format    = "webm"
+width          = 640
+height         = 360
+fps            = 30
+poster_artifact = "render-poster.png"
+judge_artifact = "render-poster.png"
