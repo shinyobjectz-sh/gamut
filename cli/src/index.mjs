@@ -14,6 +14,7 @@ import { concat } from "./commands/concat.mjs";
 import { move } from "./commands/move.mjs";
 import { verify } from "./commands/verify.mjs";
 import { render } from "./commands/render.mjs";
+import { transcribe } from "./commands/transcribe.mjs";
 import { help } from "./commands/help.mjs";
 
 const VERBS = {
@@ -28,6 +29,7 @@ const VERBS = {
   move,
   verify,
   render,
+  transcribe,
   help,
   "--help": help,
   "-h": help,

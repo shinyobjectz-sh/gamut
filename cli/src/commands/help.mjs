@@ -38,9 +38,10 @@ Output:
                            Chromium + ffmpeg. Frame-by-frame deterministic
                            via Playwright's fake clock. Audio is silent in v0
                            (filed under wb-4nlm).
-
-(Future:
-  transcribe               whisper wrapper)
+  transcribe <audio> -o <words.json> [--model <size>]
+                           Wrap a locally-installed Whisper (openai-whisper
+                           or whisper.cpp) and emit the canonical transcript
+                           shape gamut scenes consume.
 
 Each composition is a single .html file with <gm-*> custom elements.
 See packages/gamut/README.md for the format overview.`);
