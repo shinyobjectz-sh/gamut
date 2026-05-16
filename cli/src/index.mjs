@@ -7,6 +7,11 @@ import { init } from "./commands/init.mjs";
 import { inspect } from "./commands/inspect.mjs";
 import { lint } from "./commands/lint.mjs";
 import { preview } from "./commands/preview.mjs";
+import { trim } from "./commands/trim.mjs";
+import { split } from "./commands/split.mjs";
+import { cut } from "./commands/cut.mjs";
+import { concat } from "./commands/concat.mjs";
+import { move } from "./commands/move.mjs";
 import { help } from "./commands/help.mjs";
 
 const VERBS = {
@@ -14,6 +19,11 @@ const VERBS = {
   inspect,
   lint,
   preview,
+  trim,
+  split,
+  cut,
+  concat,
+  move,
   help,
   "--help": help,
   "-h": help,
