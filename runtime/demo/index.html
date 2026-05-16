@@ -83,7 +83,7 @@
             <h1 class="title">Cut from evidence.</h1>
             <p class="subtitle">A demo of gamut runtime Phase 2.</p>
             <script type="module">
-              import { onReady } from "/src/events.ts";
+              import { onReady } from "@work.books/gamut-hyperframes/ready";
               onReady("title", () => {
                 if (typeof gsap === "undefined") {
                   // No GSAP loaded in this minimal demo — fall back to
@@ -122,7 +122,7 @@
           <gm-scene id="payoff" start="4s" duration="3.5s">
             <div class="payoff">RUNTIME</div>
             <script type="module">
-              import { onReady } from "/src/events.ts";
+              import { onReady } from "@work.books/gamut-hyperframes/ready";
               onReady("payoff", (detail, target) => {
                 const el = target.querySelector(".payoff");
                 if (!el) return;
