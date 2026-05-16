@@ -5,7 +5,10 @@
   <title>__NAME__</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="./styles.css">
-  <script type="module">import "@work.books/gamut-runtime";</script>
+  <!-- gamut runtime: loaded from the dev server's virtual bootstrap.
+       For production (when published), swap to:
+       <script type="module" src="https://unpkg.com/@work.books/gamut-runtime"></script> -->
+  <script type="module" src="/__gamut_bootstrap__"></script>
   <script src="https://unpkg.com/gsap@3.13.0/dist/gsap.min.js"></script>
 </head>
 <body>

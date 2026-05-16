@@ -9,6 +9,11 @@ Read-only:
   lint <file.html>         Structural validation — dangling refs, bad times,
                            schedule overflow, duplicate ids, missing files.
   preview <file.html>      Open the composition in a local dev server.
+  verify <file.html>       Render-query in headless Chromium. Loads the comp,
+                           scrubs to per-scene keyframes, samples DOM + opacity,
+                           reports what's actually visible. Catches bugs the
+                           static linter can't see (animations ending invisible,
+                           404 assets, scene scripts that throw, etc).
 
 Editing (mutates the <gm-*> element tree; head/styles/scripts preserved):
   trim <asset> --in <t> --out <t> [-o <out>]
@@ -28,7 +33,6 @@ Editing (mutates the <gm-*> element tree; head/styles/scripts preserved):
                            compositions dedup by id. Tracks merge by id.
 
 (Future, tracked in beads under wb-4nlm:
-  verify                   render-query in headless browser
   transcribe               whisper wrapper
   render                   render to MP4)
 

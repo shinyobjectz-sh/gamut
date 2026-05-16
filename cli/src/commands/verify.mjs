@@ -1,0 +1,275 @@
+// gamut verify <file.html> — render-query in headless browser.
+//
+// Replaces enforced templates with structural feedback. Loads the
+// composition in a real Chromium, drives the playhead to per-scene
+// keyframes, and reports what's actually visible. Catches the class
+// of bug that the static linter can't see — animations that end on
+// opacity:0, scenes whose subjects don't match a DOM node, broken
+// asset 404s, scene scripts that throw.
+
+import { resolve, dirname, basename } from "node:path";
+import { existsSync } from "node:fs";
+import { startDevServer } from "../devServer.mjs";
+import { flag, hasFlag } from "../args.mjs";
+
+export async function verify(args) {
+  const file = args[0];
+  if (!file) {
+    console.error("gamut verify: missing file argument (e.g. `gamut verify gamut.html`)");
+    return 1;
+  }
+  const abs = resolve(process.cwd(), file);
+  if (!existsSync(abs)) {
+    console.error(`gamut verify: file not found: ${abs}`);
+    return 1;
+  }
+  const headed = hasFlag(args, "--headed");
+  const timeoutMs = Number(flag(args, "--timeout") ?? 30000);
+
+  const compDir = dirname(abs);
+  const compFile = basename(abs);
+
+  let server;
+  try {
+    server = await startDevServer({ compDir, port: 0 });
+  } catch (e) {
+    console.error(`gamut verify: ${e.message}`);
+    return 1;
+  }
+
+  let chromium;
+  try {
+    ({ chromium } = await import("playwright-core"));
+  } catch {
+    console.error("gamut verify: playwright-core is not installed. Run `bun install` at the workspace root.");
+    await server.close();
+    return 1;
+  }
+
+  // Try to launch — playwright-core needs a browser; the user may
+  // need to install one. We surface a useful error.
+  let browser;
+  try {
+    browser = await chromium.launch({ headless: !headed });
+  } catch (e) {
+    console.error(
+      `gamut verify: could not launch Chromium (${e.message}).\n` +
+      `  If this is the first time, install the browser binary with:\n` +
+      `    bunx playwright install chromium`,
+    );
+    await server.close();
+    return 1;
+  }
+
+  const url = `http://localhost:${server.config.server.port}/${compFile}`;
+  const findings = [];
+  const consoleErrors = [];
+  const networkFails = [];
+
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("requestfailed", (req) => {
+      networkFails.push({ url: req.url(), failure: req.failure()?.errorText ?? "?" });
+    });
+    page.on("response", (res) => {
+      if (res.status() === 404) {
+        networkFails.push({ url: res.url(), failure: "HTTP 404" });
+      }
+    });
+
+    console.log(`gamut verify: loading ${url}`);
+    await page.goto(url, { timeout: timeoutMs, waitUntil: "load" });
+
+    // Wait for the runtime to register and gm-doc to finish parsing.
+    await page.waitForFunction(() => {
+      const doc = document.querySelector("gm-doc");
+      return doc && typeof doc.seekFrame === "function" && doc.totalFrames > 0;
+    }, { timeout: timeoutMs });
+
+    const meta = await page.evaluate(() => {
+      const doc = document.querySelector("gm-doc");
+      return {
+        fps: doc.fps,
+        totalFrames: doc.totalFrames,
+        scenes: Array.from(document.querySelectorAll("gm-scene")).map((s) => ({
+          id: s.getAttribute("id"),
+          start: s.getAttribute("start"),
+          duration: s.getAttribute("duration"),
+        })),
+      };
+    });
+
+    console.log(`               doc fps=${meta.fps} duration=${meta.totalFrames}f scenes=${meta.scenes.length}`);
+
+    // Parse scene windows for sampling.
+    const sceneWindows = await page.evaluate(() => {
+      const doc = document.querySelector("gm-doc");
+      const fps = doc.fps;
+      const parse = (raw) => {
+        const v = raw.trim();
+        if (v.endsWith("f")) return Number(v.slice(0, -1)) || 0;
+        if (v.endsWith("s")) return Math.round((Number(v.slice(0, -1)) || 0) * fps);
+        const m = v.match(/^(\d{2}):(\d{2}):(\d{2}):(\d{2})$/);
+        if (m) return (Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3])) * fps + Number(m[4]);
+        return 0;
+      };
+      return Array.from(document.querySelectorAll("gm-scene")).map((s) => {
+        const start = parse(s.getAttribute("start") ?? "0s");
+        const dur = parse(s.getAttribute("duration") ?? "0s");
+        return {
+          id: s.getAttribute("id"),
+          startFrame: start,
+          endFrame: start + dur,
+          midFrame: start + Math.floor(dur / 2),
+        };
+      });
+    });
+
+    for (const sw of sceneWindows) {
+      // GSAP runs on its own wall clock — seekFrame() doesn't rewind
+      // it. To sample what viewers actually see at the scene's
+      // start/mid/end, we mount the scene (seek to start) then advance
+      // wall time by the matching number of milliseconds before
+      // sampling. This is slower than ideal but matches reality.
+      const sceneDurFrames = sw.endFrame - sw.startFrame;
+      const sceneDurMs = (sceneDurFrames / meta.fps) * 1000;
+      const sampleStart = await sampleSceneAfterMount(page, sw.id, sw.startFrame, 80);
+      const sample = await sampleSceneAfterMount(page, sw.id, sw.startFrame, sceneDurMs / 2);
+      const sampleEnd = await sampleSceneAfterMount(page, sw.id, sw.startFrame, sceneDurMs - 100);
+
+      if (!sample.mounted) {
+        findings.push({
+          severity: "error",
+          code: "scene-not-mounted",
+          message: `scene '${sw.id}': container missing at midpoint (frame ${sw.midFrame})`,
+          at: `gm-scene[id=${sw.id}]`,
+        });
+        continue;
+      }
+      if (sample.contentLen < 8) {
+        findings.push({
+          severity: "warning",
+          code: "scene-empty",
+          message: `scene '${sw.id}': mounted but content length is ${sample.contentLen} (likely empty)`,
+          at: `gm-scene[id=${sw.id}]`,
+        });
+      }
+      if (sample.visibleRects === 0) {
+        findings.push({
+          severity: "error",
+          code: "scene-not-visible",
+          message: `scene '${sw.id}': zero elements with non-zero bounding-rect at midpoint`,
+          at: `gm-scene[id=${sw.id}]`,
+        });
+      }
+      // Animation actually animates? Compare layouts between start
+      // and mid; if identical AND mid is fully opaque, that's fine
+      // (static scene); if start equals end AND end is invisible,
+      // that's likely an animation ending at opacity 0.
+      if (sampleEnd.maxOpacity < 0.05) {
+        findings.push({
+          severity: "warning",
+          code: "scene-ends-invisible",
+          message: `scene '${sw.id}': all elements have opacity < 0.05 at end frame (animation likely ends on opacity:0)`,
+          at: `gm-scene[id=${sw.id}]`,
+        });
+      }
+      if (sample.rectSig === sampleStart.rectSig && sample.maxOpacity === sampleStart.maxOpacity) {
+        findings.push({
+          severity: "warning",
+          code: "scene-no-motion",
+          message: `scene '${sw.id}': no DOM rect or opacity change between start and midpoint (static scene or animation didn't fire)`,
+          at: `gm-scene[id=${sw.id}]`,
+        });
+      }
+    }
+
+    for (const err of consoleErrors) {
+      findings.push({
+        severity: "error",
+        code: "console-error",
+        message: `runtime console.error: ${err.slice(0, 200)}`,
+      });
+    }
+    for (const f of networkFails) {
+      // Ignore favicon and Vite's dev-only probes.
+      if (f.url.includes("/favicon.ico")) continue;
+      if (f.url.includes("/@vite/") || f.url.includes("/@id/")) continue;
+      findings.push({
+        severity: "error",
+        code: "asset-load-failed",
+        message: `${f.url} → ${f.failure}`,
+      });
+    }
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+
+  if (findings.length === 0) {
+    console.log(`${file}: verify clean — ${meta.scenes.length} scene${meta.scenes.length === 1 ? "" : "s"} sampled, no findings`);
+    return 0;
+  }
+
+  const sorted = findings.sort((a, b) =>
+    a.severity === b.severity ? 0 : a.severity === "error" ? -1 : 1,
+  );
+  for (const f of sorted) {
+    const tag = f.severity === "error" ? "error " : "warn  ";
+    const at = f.at ? `  (${f.at})` : "";
+    console.log(`  ${tag} [${f.code}] ${f.message}${at}`);
+  }
+  const errors = findings.filter((f) => f.severity === "error").length;
+  const warnings = findings.length - errors;
+  console.log("");
+  console.log(`${file}: ${errors} error${errors === 1 ? "" : "s"}, ${warnings} warning${warnings === 1 ? "" : "s"}`);
+  return errors > 0 ? 1 : 0;
+}
+
+async function sampleSceneAfterMount(page, sceneId, startFrame, msAfterMount) {
+  // Mount the scene by seeking to its start (which triggers
+  // hf:ready). Then wait `msAfterMount` wall-clock ms — GSAP runs on
+  // wall time so this matches what a viewer playing through would
+  // see at (startFrame + msAfterMount * fps / 1000).
+  await page.evaluate((f) => {
+    const doc = document.querySelector("gm-doc");
+    doc.pause();
+    doc.seekFrame(f);
+  }, startFrame);
+  await page.waitForTimeout(Math.max(50, Math.round(msAfterMount)));
+  return await page.evaluate((sid) => {
+    const mount = document.querySelector(`.gm-scene-mount[data-scene-id="${sid}"]`);
+    if (!mount) return { mounted: false, contentLen: 0, visibleRects: 0, maxOpacity: 0, rectSig: "" };
+    // Only count visual elements (not <script>, <style>, <link>, <meta>
+    // etc. — these always have getComputedStyle.opacity === '1' and
+    // confuse the maxOpacity check).
+    const NON_VISUAL = new Set(["SCRIPT", "STYLE", "LINK", "META", "TITLE", "TEMPLATE", "NOSCRIPT"]);
+    const all = Array.from(mount.querySelectorAll("*")).filter(
+      (el) => !NON_VISUAL.has(el.tagName),
+    );
+    if (all.length === 0) {
+      return { mounted: true, contentLen: mount.innerHTML.length, visibleRects: 0, maxOpacity: 0, rectSig: "" };
+    }
+    let visible = 0;
+    let maxOp = 0;
+    const sigs = [];
+    for (const el of all) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) visible++;
+      const op = Number(getComputedStyle(el).opacity);
+      if (op > maxOp) maxOp = op;
+      sigs.push(`${Math.round(r.x)},${Math.round(r.y)},${Math.round(r.width)}x${Math.round(r.height)},${op.toFixed(2)}`);
+    }
+    return {
+      mounted: true,
+      contentLen: mount.innerHTML.length,
+      visibleRects: visible,
+      maxOpacity: maxOp,
+      rectSig: sigs.join("|"),
+    };
+  }, sceneId);
+}
+

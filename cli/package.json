@@ -12,7 +12,8 @@
   },
   "dependencies": {
     "@work.books/gamut-runtime": "workspace:*",
-    "linkedom": "^0.18.0"
+    "linkedom": "^0.18.0",
+    "playwright-core": "^1.49.0"
   },
   "devDependencies": {
     "@types/bun": "^1.3.14",

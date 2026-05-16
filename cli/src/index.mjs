@@ -12,6 +12,7 @@ import { split } from "./commands/split.mjs";
 import { cut } from "./commands/cut.mjs";
 import { concat } from "./commands/concat.mjs";
 import { move } from "./commands/move.mjs";
+import { verify } from "./commands/verify.mjs";
 import { help } from "./commands/help.mjs";
 
 const VERBS = {
@@ -24,6 +25,7 @@ const VERBS = {
   cut,
   concat,
   move,
+  verify,
   help,
   "--help": help,
   "-h": help,
