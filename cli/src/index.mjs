@@ -1,0 +1,34 @@
+// cw — imperative editing CLI for gamut compositions.
+//
+// Verb-dispatch entry. Each command lives in its own module so the
+// surface stays grep-friendly and additions are local.
+
+import { init } from "./commands/init.mjs";
+import { inspect } from "./commands/inspect.mjs";
+import { lint } from "./commands/lint.mjs";
+import { preview } from "./commands/preview.mjs";
+import { help } from "./commands/help.mjs";
+
+const VERBS = {
+  init,
+  inspect,
+  lint,
+  preview,
+  help,
+  "--help": help,
+  "-h": help,
+};
+
+export async function run(argv) {
+  const [verb, ...rest] = argv;
+  if (!verb) {
+    await help([]);
+    return 0;
+  }
+  const fn = VERBS[verb];
+  if (!fn) {
+    console.error(`cw: unknown command '${verb}'. Run \`cw help\` for the verb list.`);
+    return 1;
+  }
+  return await fn(rest);
+}

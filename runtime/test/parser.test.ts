@@ -100,6 +100,28 @@ describe("parseDocument", () => {
     }
   });
 
+  test("scene content inside <template> is preserved", () => {
+    const html = wrap(`<gm-doc fps="30" resolution="1920x1080" aspect="16:9">
+      <gm-timeline id="t" duration="2s">
+        <gm-track id="a" z="0">
+          <gm-scene id="tmpl-scene" start="0s" duration="2s">
+            <template>
+              <h1 class="x">Inside template</h1>
+              <script>console.log("only-runs-on-mount");</script>
+            </template>
+          </gm-scene>
+        </gm-track>
+      </gm-timeline>
+    </gm-doc>`);
+    const doc = parseDocument(html);
+    const scene = doc.timeline.tracks[0].items[0];
+    expect(scene.kind).toBe("scene");
+    if (scene.kind === "scene") {
+      expect(scene.inlineHtml).toContain("Inside template");
+      expect(scene.inlineHtml).toContain("only-runs-on-mount");
+    }
+  });
+
   test("external scene preserves src", () => {
     const doc = parseDocument(CANONICAL_HTML);
     const overlays = doc.timeline.tracks.find((t) => t.id === "overlays")!;

@@ -44,6 +44,9 @@ export class GamutDoc extends HTMLElement {
   private playBtn: HTMLButtonElement | null = null;
   private adjustments: AdjustmentApplicator | null = null;
   private mounts = new Map<string, ItemMount>();
+  /** Keys for which spawnMount is in-flight. Prevents double-mount when
+   *  a scene's async fetch hasn't resolved by the next refresh tick. */
+  private pending = new Set<string>();
   private assetById = new Map<string, Asset>();
   private resizeObserver: ResizeObserver | null = null;
 
@@ -209,7 +212,7 @@ export class GamutDoc extends HTMLElement {
         if (item.kind !== "scene" && item.kind !== "clip") continue;
         if (within) {
           seen.add(key);
-          if (!this.mounts.has(key)) {
+          if (!this.mounts.has(key) && !this.pending.has(key)) {
             this.spawnMount(track, item, zBase + itemIdx, key);
           }
           const m = this.mounts.get(key);
@@ -251,12 +254,14 @@ export class GamutDoc extends HTMLElement {
   ): void {
     if (!this.viewport || !this.resolved) return;
     if (item.kind === "scene") {
+      this.pending.add(key);
       void mountScene(item, {
         viewport: this.viewport,
         fps: this.resolved.fps,
         baseUrl: this.baseHrefForRelativeFetches(),
         zIndex,
       }).then((mount) => {
+        this.pending.delete(key);
         // The mount may arrive after the playhead has moved past the
         // scene window — guard with a fresh range check.
         const currentFrame = this.playhead?.frame ?? 0;
@@ -269,6 +274,8 @@ export class GamutDoc extends HTMLElement {
         };
         (itemMount as any).sceneMount = mount;
         this.mounts.set(key, itemMount);
+      }).catch(() => {
+        this.pending.delete(key);
       });
     } else if (item.kind === "clip") {
       const asset = this.assetById.get(item.asset);

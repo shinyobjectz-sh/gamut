@@ -151,13 +151,25 @@ function parseClip(el: Element): Clip {
 
 function parseScene(el: Element): Scene {
   const src = attrOpt(el, "src");
+  // Inline scene content goes inside a <template> child so its
+  // <script> blocks stay inert at page-parse time and only run when
+  // the runtime clones them at mount. The runtime needs single
+  // execution; without <template> wrapping, scripts run twice (once
+  // at parse, once at mount). For backward compatibility we still
+  // accept raw children if no <template> is present.
+  const tmpl = elementChildren(el).find((c) => c.tagName.toLowerCase() === "template");
+  const inline = src
+    ? undefined
+    : tmpl
+      ? (tmpl as HTMLTemplateElement).innerHTML.trim() || undefined
+      : el.innerHTML.trim() || undefined;
   return {
     kind: "scene",
     id: attrOr(el, "id", `scene-${anonSceneCounter()}`),
     start: attrRequired(el, "start"),
     duration: attrRequired(el, "duration"),
     src,
-    inlineHtml: src ? undefined : el.innerHTML.trim() || undefined,
+    inlineHtml: inline,
     ...visualAttrs(el),
   };
 }

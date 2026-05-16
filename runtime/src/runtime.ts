@@ -10,14 +10,24 @@
 import { GamutDoc } from "./elements/GamutDoc";
 import { GmDataElement } from "./elements/DataElement";
 import { injectRuntimeStyle } from "./style";
+import { onReady, onTick } from "./events";
 
 /**
  * Idempotent registration. Calling more than once is safe — the
  * customElements registry rejects duplicate definitions, so we guard.
+ *
+ * Also exposes `window.gamut = { onReady, onTick }` so plain
+ * <script> blocks inside <gm-scene> can call these without ESM
+ * imports — handy for inline authoring and for environments (like
+ * Vite's html-proxy) that don't apply workspace aliases to inline
+ * module scripts.
  */
 export function register(): void {
   if (typeof customElements === "undefined") return;
   injectRuntimeStyle();
+  if (typeof window !== "undefined") {
+    (window as any).gamut = (window as any).gamut ?? { onReady, onTick };
+  }
   define("gm-doc", GamutDoc);
   // Each data element needs its own constructor — customElements
   // rejects sharing one class across multiple tag names.
