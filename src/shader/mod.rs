@@ -16,8 +16,10 @@
 //! `render::wgpu_device_handle()` and shared with the GPU Vello renderer
 //! from Phase 7a.
 
+pub mod blur;
 pub mod transition;
 
+pub use blur::gaussian_rgba;
 pub use transition::{shady_source, TransitionPipeline, TransitionSource};
 
 use std::sync::Arc;

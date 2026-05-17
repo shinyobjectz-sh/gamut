@@ -84,6 +84,14 @@ rustfft = "6"
 shady = { path = "../shady" }
 bytemuck = { version = "1", features = ["derive"] }
 
+# Note on blur: we tried `imageproc::filter::gaussian_blur_f32`, but
+# imageproc ≥0.26 requires `image ^0.25.8` while blitz-dom 0.3.0-alpha.3
+# pins `image = "=0.25.6"`. No version of imageproc resolves under that
+# constraint. Per the rust-wgsl-ecosystem inventory, blur is in the
+# "no clean standalone crate" gap anyway, so we ship a small textbook
+# separable Gaussian in src/shader/blur.rs — canonical algorithm,
+# zero extra dependency surface.
+
 # CLI argument parsing. Used by the single `gamut` binary for subcommand
 # dispatch (render, verify, query, shader).
 clap = { version = "4", features = ["derive"] }

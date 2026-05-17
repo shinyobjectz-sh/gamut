@@ -69,6 +69,10 @@ pub struct TransitionPipeline {
     /// Layout of the shady emit's uniform table — order matches what we
     /// write into `uniform_buf` per frame.
     uniform_kinds: Vec<UniformKind>,
+    /// Pre-pass instructions from shady's emit. Applied to input bytes
+    /// before texture upload — see `pub fn render`. Today only `CpuBlur`
+    /// is implemented; future PreEffect variants land here too.
+    pre_effects: Vec<shady::PreEffect>,
 }
 
 /// CPU mirror of the WGSL Uniforms struct emitted by shady, with proper
@@ -376,6 +380,7 @@ impl TransitionPipeline {
             readback,
             bytes_per_row,
             uniform_kinds: emit.uniforms.iter().map(|u| u.kind.clone()).collect(),
+            pre_effects: pass.pre_effects.clone(),
         })
     }
 
@@ -396,9 +401,24 @@ impl TransitionPipeline {
         // Update uniforms.
         let bytes = pack_uniforms(&self.uniform_kinds, t_secs, self.width, self.height, progress);
         self.queue.write_buffer(&self.uniform_buf, 0, &bytes);
-        // Upload input frames.
-        upload_rgba(&self.queue, &self.tex_a, frame_a, self.width, self.height);
-        upload_rgba(&self.queue, &self.tex_b, frame_b, self.width, self.height);
+
+        // Apply shady-declared pre-effects. The shader sees inputs that
+        // already had .blur() etc. applied — keeps the WGSL math out of
+        // shady's emit, lets us swap implementations later without touching
+        // the DSL surface.
+        let (frame_a_owned, frame_b_owned) = apply_pre_effects(
+            &self.pre_effects,
+            frame_a,
+            frame_b,
+            self.width,
+            self.height,
+        );
+        let frame_a_ref: &[u8] = frame_a_owned.as_deref().unwrap_or(frame_a);
+        let frame_b_ref: &[u8] = frame_b_owned.as_deref().unwrap_or(frame_b);
+
+        // Upload (possibly pre-effected) input frames.
+        upload_rgba(&self.queue, &self.tex_a, frame_a_ref, self.width, self.height);
+        upload_rgba(&self.queue, &self.tex_b, frame_b_ref, self.width, self.height);
 
         let mut encoder = self
             .device
@@ -484,6 +504,56 @@ impl TransitionPipeline {
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
+}
+
+/// Walk shady's PreEffect list and apply each to the appropriate input
+/// buffer. Returns owned `Vec<u8>` for any channel that had effects
+/// applied; `None` if the channel was untouched (callers can keep using
+/// the original `&[u8]`).
+fn apply_pre_effects(
+    effects: &[shady::PreEffect],
+    frame_a: &[u8],
+    frame_b: &[u8],
+    width: u32,
+    height: u32,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    if effects.is_empty() {
+        return (None, None);
+    }
+    let mut a: Option<Vec<u8>> = None;
+    let mut b: Option<Vec<u8>> = None;
+    for effect in effects {
+        match effect {
+            shady::PreEffect::CpuBlur {
+                input_channel,
+                radius,
+            } => {
+                let target = match input_channel {
+                    0 => &mut a,
+                    1 => &mut b,
+                    other => {
+                        eprintln!(
+                            "gamut: PreEffect::CpuBlur on input_channel {} ignored \
+                             — transition pipeline only has 2 channels (0,1)",
+                            other
+                        );
+                        continue;
+                    }
+                };
+                if target.is_none() {
+                    *target = Some(if *input_channel == 0 {
+                        frame_a.to_vec()
+                    } else {
+                        frame_b.to_vec()
+                    });
+                }
+                if let Some(buf) = target.as_mut() {
+                    super::blur::gaussian_rgba(buf, width, height, *radius);
+                }
+            }
+        }
+    }
+    (a, b)
 }
 
 fn create_input_texture(device: &wgpu::Device, w: u32, h: u32, label: &str) -> wgpu::Texture {
