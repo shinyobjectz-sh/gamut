@@ -17,9 +17,11 @@
 //! from Phase 7a.
 
 pub mod blur;
+pub mod gpu_blur;
 pub mod transition;
 
 pub use blur::gaussian_rgba;
+pub use gpu_blur::GpuBlurPipeline;
 pub use transition::{shady_source, TransitionPipeline, TransitionSource};
 
 use std::sync::Arc;

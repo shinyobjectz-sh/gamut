@@ -69,10 +69,15 @@ pub struct TransitionPipeline {
     /// Layout of the shady emit's uniform table — order matches what we
     /// write into `uniform_buf` per frame.
     uniform_kinds: Vec<UniformKind>,
-    /// Pre-pass instructions from shady's emit. Applied to input bytes
-    /// before texture upload — see `pub fn render`. Today only `CpuBlur`
-    /// is implemented; future PreEffect variants land here too.
+    /// Pre-pass instructions from shady's emit. Applied per-frame
+    /// before the main shader runs — see `pub fn render`.
     pre_effects: Vec<shady::PreEffect>,
+    /// GPU blur pipelines for any input channel that shady requested
+    /// via `PreEffect::GpuBlur`. Keyed by `input_channel`; the bind
+    /// group binds the corresponding `blurred_view` in place of the
+    /// raw `tex_a`/`tex_b` view. Per-frame `render()` records both
+    /// blur passes into the command encoder before the main pass.
+    gpu_blurs: Vec<(u32, super::gpu_blur::GpuBlurPipeline)>,
 }
 
 /// CPU mirror of the WGSL Uniforms struct emitted by shady, with proper
@@ -208,6 +213,40 @@ impl TransitionPipeline {
         let tex_a_view = tex_a.create_view(&wgpu::TextureViewDescriptor::default());
         let tex_b_view = tex_b.create_view(&wgpu::TextureViewDescriptor::default());
 
+        // For each `PreEffect::GpuBlur`, allocate a 2-pass blur
+        // pipeline. The corresponding `blurred_view` replaces the raw
+        // tex_a/tex_b view in the bind group below. CpuBlur is handled
+        // in `render()` per-frame.
+        let mut gpu_blurs: Vec<(u32, super::gpu_blur::GpuBlurPipeline)> = Vec::new();
+        for effect in &pass.pre_effects {
+            if let shady::PreEffect::GpuBlur {
+                input_channel,
+                radius,
+            } = effect
+            {
+                let input_view = match input_channel {
+                    0 => &tex_a_view,
+                    1 => &tex_b_view,
+                    other => {
+                        return Err(format!(
+                            "shady GpuBlur on input_channel {other} — transition \
+                             pipeline only has 2 channels (0, 1)"
+                        ));
+                    }
+                };
+                let blur = super::gpu_blur::GpuBlurPipeline::new(
+                    &device,
+                    queue.clone(),
+                    input_view,
+                    width,
+                    height,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    *radius,
+                );
+                gpu_blurs.push((*input_channel, blur));
+            }
+        }
+
         // Output texture (we render into this) + a CPU-readable buffer we
         // copy the result into for the encoder.
         let out_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -288,6 +327,18 @@ impl TransitionPipeline {
             entries: &layout_entries,
         });
 
+        // Helper: when channel `ch` has an associated GpuBlur, the main
+        // shader reads from the blurred view; otherwise it reads from
+        // the raw input view.
+        let view_for_channel = |ch: u32| -> &wgpu::TextureView {
+            for (c, blur) in &gpu_blurs {
+                if *c == ch {
+                    return &blur.blurred_view;
+                }
+            }
+            if ch == 0 { &tex_a_view } else { &tex_b_view }
+        };
+
         // Bind group entries — order matches the layout above.
         let mut entries: Vec<wgpu::BindGroupEntry> = Vec::new();
         entries.push(wgpu::BindGroupEntry {
@@ -298,7 +349,7 @@ impl TransitionPipeline {
         if n_input_channels >= 1 {
             entries.push(wgpu::BindGroupEntry {
                 binding: next_binding,
-                resource: wgpu::BindingResource::TextureView(&tex_a_view),
+                resource: wgpu::BindingResource::TextureView(view_for_channel(0)),
             });
             next_binding += 1;
             entries.push(wgpu::BindGroupEntry {
@@ -310,7 +361,7 @@ impl TransitionPipeline {
         if n_input_channels >= 2 {
             entries.push(wgpu::BindGroupEntry {
                 binding: next_binding,
-                resource: wgpu::BindingResource::TextureView(&tex_b_view),
+                resource: wgpu::BindingResource::TextureView(view_for_channel(1)),
             });
             next_binding += 1;
             entries.push(wgpu::BindGroupEntry {
@@ -381,6 +432,7 @@ impl TransitionPipeline {
             bytes_per_row,
             uniform_kinds: emit.uniforms.iter().map(|u| u.kind.clone()).collect(),
             pre_effects: pass.pre_effects.clone(),
+            gpu_blurs,
         })
     }
 
@@ -402,11 +454,11 @@ impl TransitionPipeline {
         let bytes = pack_uniforms(&self.uniform_kinds, t_secs, self.width, self.height, progress);
         self.queue.write_buffer(&self.uniform_buf, 0, &bytes);
 
-        // Apply shady-declared pre-effects. The shader sees inputs that
-        // already had .blur() etc. applied — keeps the WGSL math out of
-        // shady's emit, lets us swap implementations later without touching
-        // the DSL surface.
-        let (frame_a_owned, frame_b_owned) = apply_pre_effects(
+        // Apply CPU pre-effects (PreEffect::CpuBlur fallback). GpuBlur
+        // is encoded as a real GPU pass below — no byte-level work.
+        // shady picks the variant per emit; consumers may not need both
+        // simultaneously but the dispatcher handles each correctly.
+        let (frame_a_owned, frame_b_owned) = apply_cpu_pre_effects(
             &self.pre_effects,
             frame_a,
             frame_b,
@@ -416,7 +468,7 @@ impl TransitionPipeline {
         let frame_a_ref: &[u8] = frame_a_owned.as_deref().unwrap_or(frame_a);
         let frame_b_ref: &[u8] = frame_b_owned.as_deref().unwrap_or(frame_b);
 
-        // Upload (possibly pre-effected) input frames.
+        // Upload (possibly CPU-pre-effected) input frames.
         upload_rgba(&self.queue, &self.tex_a, frame_a_ref, self.width, self.height);
         upload_rgba(&self.queue, &self.tex_b, frame_b_ref, self.width, self.height);
 
@@ -425,6 +477,14 @@ impl TransitionPipeline {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("transition_encoder"),
             });
+
+        // GpuBlur pre-passes — separable Gaussian on each requested
+        // input channel. Each blur pipeline writes its `blurred_view`,
+        // which the main bind group already points at; the main pass
+        // below samples the blurred output transparently.
+        for (_ch, blur) in &self.gpu_blurs {
+            blur.encode(&mut encoder);
+        }
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("transition_rp"),
@@ -506,11 +566,15 @@ impl TransitionPipeline {
     }
 }
 
-/// Walk shady's PreEffect list and apply each to the appropriate input
-/// buffer. Returns owned `Vec<u8>` for any channel that had effects
+/// Walk shady's PreEffect list and apply CPU-side effects to the input
+/// bytes. Returns owned `Vec<u8>` for any channel that had effects
 /// applied; `None` if the channel was untouched (callers can keep using
 /// the original `&[u8]`).
-fn apply_pre_effects(
+///
+/// Only `PreEffect::CpuBlur` is handled here — `PreEffect::GpuBlur` is
+/// encoded into the command buffer in the main render path and runs
+/// against the already-uploaded texture, so this function ignores it.
+fn apply_cpu_pre_effects(
     effects: &[shady::PreEffect],
     frame_a: &[u8],
     frame_b: &[u8],
@@ -550,6 +614,9 @@ fn apply_pre_effects(
                 if let Some(buf) = target.as_mut() {
                     super::blur::gaussian_rgba(buf, width, height, *radius);
                 }
+            }
+            shady::PreEffect::GpuBlur { .. } => {
+                // Handled by the GpuBlurPipeline in TransitionPipeline::render.
             }
         }
     }
