@@ -14,16 +14,20 @@
 <body>
   <gm-doc fps="30" resolution="1920x1080" aspect="16:9">
 
+    <!-- Assets — replace the placeholders in ./assets/ with your real
+         media. `gamut init` generated a test-pattern video and a sine
+         tone so the scaffold renders end-to-end out of the box. -->
+    <gm-asset id="demo-clip" kind="video"      src="./assets/demo.mp4"></gm-asset>
+    <gm-asset id="vo-tone"   kind="audio"      src="./assets/vo-tone.mp3"></gm-asset>
+
     <gm-timeline id="main" duration="6s">
 
-      <gm-track id="background" z="0">
-        <gm-scene id="bg" start="0s" duration="6s">
-          <template>
-            <div class="bg"></div>
-          </template>
-        </gm-scene>
+      <!-- z=0: base video layer. Plays a clip-asset from in/out range. -->
+      <gm-track id="base" z="0">
+        <gm-clip asset="demo-clip" start="0s" in="0s" out="6s"></gm-clip>
       </gm-track>
 
+      <!-- z=10: overlay scenes with handwritten GSAP motion. -->
       <gm-track id="content" z="10">
         <gm-scene id="hello" start="0.4s" duration="3s">
           <template>
@@ -53,8 +57,18 @@
         </gm-scene>
       </gm-track>
 
+      <!-- z=20: color grade applied to the viewport as CSS filter. -->
       <gm-track id="grading" z="20">
         <gm-adjustment start="0s" duration="6s" filter="contrast(1.04) saturate(1.06)"></gm-adjustment>
+      </gm-track>
+
+      <!-- Audio cues live on their own track. z doesn't affect audio
+           (it never composites visually) but every track needs a
+           unique z. The mixer handles per-cue vol / pan / fade-in /
+           fade-out / duck envelopes. -->
+      <gm-track id="audio" z="30">
+        <gm-audio asset="vo-tone" start="0.5s" duration="5s"
+                  volume="0.4" fade-in="0.3" fade-out="0.5"></gm-audio>
       </gm-track>
 
     </gm-timeline>
