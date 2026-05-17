@@ -6,6 +6,13 @@ export { lintDocument, summariseFindings, type LintOptions } from "./lint";
 
 // Runtime — auto-registers gm-* custom elements on import.
 export { register, GamutDoc, GmDataElement } from "./runtime";
-export { onReady, onTick, type ReadyDetail, type TickDetail } from "./events";
+export {
+  onReady,
+  onTick,
+  registerTimeline,
+  type ReadyDetail,
+  type TickDetail,
+  type RegisteredTimeline,
+} from "./events";
 export { createPlayhead, type Playhead, type PlayheadOptions } from "./playhead";
 export { AudioMixer, type MixerOptions } from "./audioMixer";

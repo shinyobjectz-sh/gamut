@@ -289,6 +289,17 @@ export class GamutDoc extends HTMLElement {
         };
         (itemMount as any).sceneMount = mount;
         this.mounts.set(key, itemMount);
+        // Fire an immediate hf:tick at the current playhead frame so
+        // any registered timeline (gamut.registerTimeline + the
+        // dispatchTick → tl.progress() path) gets its first
+        // progress() call right after the scene's inline script
+        // registered the timeline. Without this the timeline sits at
+        // its default state until the next rAF tick — which never
+        // arrives when the playhead is paused (e.g. during gamut
+        // verify sampling).
+        if (this.resolved) {
+          tickScene(mount, currentFrame, this.resolved.fps);
+        }
       }).catch(() => {
         this.pending.delete(key);
       });

@@ -27,29 +27,29 @@
         <gm-clip asset="demo-clip" start="0s" in="0s" out="6s"></gm-clip>
       </gm-track>
 
-      <!-- z=10: overlay scenes with handwritten GSAP motion. Note the
-           entrance/exit pattern — every scene that isn't the final
-           scene gets BOTH an enter tween (gsap.from at the start) and
-           an exit tween (gsap.to near the end). Without the exit,
-           viewers see a hard cut to the next scene. The two scenes
-           overlap by 0.4s (hello ends at 3.5s, payoff starts at 3.1s)
-           so the exit of one bleeds into the entry of the other —
-           `gamut verify` flags scene-hard-cut when this is missing. -->
+      <!-- z=10: overlay scenes using the registered-timeline pattern.
+           Each scene builds ONE paused GSAP timeline and registers it
+           via gamut.registerTimeline(sceneId, tl). The runtime drives
+           tl.progress(localFrame / durationFrames) on every tick — so
+           the timeline's full length is THE scene's window, regardless
+           of the GSAP timeline's natural duration. Enter at the start
+           (time 0), exit at the end (time = scene duration). Scrub-safe
+           by construction; verify samples any frame and gets the right
+           state instantly. -->
       <gm-track id="content" z="10">
         <gm-scene id="hello" start="0.4s" duration="3.1s">
           <template>
             <h1 class="hello">__NAME__</h1>
             <p class="sub">Built with gamut.</p>
             <script>
-              gamut.onReady("hello", () => {
-                // Enter
-                gsap.from(".hello", { y: 80, opacity: 0, duration: 0.8, ease: "back.out(1.6)" });
-                gsap.from(".sub", { y: 40, opacity: 0, duration: 0.7, delay: 0.2, ease: "power3.out" });
-                // Exit — runs 2.4s after mount (scene duration is 3.1s,
-                // exit duration is 0.6s, so exit completes at scene end)
-                gsap.to(".hello", { y: -40, opacity: 0, duration: 0.6, delay: 2.4, ease: "power2.in" });
-                gsap.to(".sub", { y: -20, opacity: 0, duration: 0.5, delay: 2.5, ease: "power2.in" });
-              });
+              const tl = gsap.timeline({ paused: true });
+              // Enter — the first 0.8s
+              tl.from(".hello", { y: 80, opacity: 0, duration: 0.8, ease: "back.out(1.6)" }, 0);
+              tl.from(".sub",   { y: 40, opacity: 0, duration: 0.7, ease: "power3.out" }, 0.2);
+              // Exit — the last 0.6s (timeline runs to 3.1s = scene duration)
+              tl.to(".hello",   { y: -40, opacity: 0, duration: 0.6, ease: "power2.in" }, 2.5);
+              tl.to(".sub",     { y: -20, opacity: 0, duration: 0.5, ease: "power2.in" }, 2.6);
+              gamut.registerTimeline("hello", tl);
             </script>
           </template>
         </gm-scene>
@@ -58,12 +58,14 @@
           <template>
             <div class="payoff">WRITE YOUR OWN.</div>
             <script>
-              gamut.onReady("payoff", () => {
-                gsap.from(".payoff", {
-                  scale: 0.7, opacity: 0, filter: "blur(20px)",
-                  duration: 0.7, ease: "back.out(1.4)",
-                });
-              });
+              window.__payoffRan = (window.__payoffRan ?? 0) + 1;
+              const tl = gsap.timeline({ paused: true });
+              tl.from(".payoff", {
+                scale: 0.7, opacity: 0, filter: "blur(20px)",
+                duration: 0.7, ease: "back.out(1.4)",
+              }, 0);
+              // Terminal scene — no exit tween needed (nothing to cut to)
+              gamut.registerTimeline("payoff", tl);
             </script>
           </template>
         </gm-scene>

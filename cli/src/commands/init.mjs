@@ -59,13 +59,17 @@ async function generatePlaceholderMedia(assetsDir) {
   const videoPath = join(assetsDir, "demo.mp4");
   const audioPath = join(assetsDir, "vo-tone.mp3");
   try {
-    // 6-second test pattern at 1920x1080, 30fps, H.264, faststart so
-    // gamut verify's scrubbing doesn't trip on slow range-request
-    // completion. Small file (<1MB).
+    // 6-second calm dark gradient at 1920x1080, 30fps, H.264 +
+    // faststart. The `gradients` filter slowly drifts between four
+    // muted near-black tones — gentle visible motion (proves the
+    // clip is playing) without the SMPTE-color-bar loudness of
+    // testsrc2 (which fought every overlay scene in the scaffold
+    // and read as a broken-demo rather than a working scaffold).
+    // Replace this with your real footage.
     await runFfmpeg([
       "-y", "-loglevel", "error",
       "-f", "lavfi",
-      "-i", "testsrc2=size=1920x1080:rate=30:duration=6",
+      "-i", "gradients=size=1920x1080:rate=30:duration=6:speed=0.02:c0=0x0f1116:c1=0x1d2330:c2=0x141821:c3=0x0f1116:nb_colors=4",
       "-c:v", "libx264",
       "-preset", "veryfast",
       "-pix_fmt", "yuv420p",

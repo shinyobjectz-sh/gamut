@@ -7,7 +7,7 @@
 // re-executes any <script> tags in the scene markup (HTML parsers
 // don't run scripts injected via innerHTML — we recreate them).
 
-import { dispatchReady, dispatchTick } from "./events";
+import { dispatchReady, dispatchTick, clearRegisteredTimeline } from "./events";
 import type { ResolvedScene } from "./types";
 
 export interface SceneMount {
@@ -43,7 +43,7 @@ export async function mountScene(
   // the original element stays hidden); src= triggers a fetch.
   if (scene.inlineHtml) {
     el.innerHTML = scene.inlineHtml;
-    executeScripts(el);
+    executeScripts(el, `scene:${scene.id}`);
   } else if (scene.src) {
     try {
       const url = resolveUrl(scene.src, ctx.baseUrl);
@@ -77,6 +77,11 @@ export async function mountScene(
     el,
     scene,
     cleanup() {
+      // Drop any timeline registration first — if the scene re-mounts
+      // later, the script will re-register a fresh paused timeline.
+      // Leaving a stale registration around would cause the runtime
+      // to drive a torn-down timeline.
+      clearRegisteredTimeline(scene.id);
       el.remove();
     },
   };
@@ -99,8 +104,16 @@ export function tickScene(mount: SceneMount, globalFrame: number, fps: number): 
  * Re-execute any <script> tags inside an element. Necessary because
  * scripts injected via innerHTML don't run.
  */
-function executeScripts(root: Element): void {
+function executeScripts(root: Element, debugLabel = "?"): void {
   const scripts = Array.from(root.querySelectorAll("script"));
+  if (typeof window !== "undefined") {
+    (window as any).__execLog = (window as any).__execLog ?? [];
+    (window as any).__execLog.push({
+      label: debugLabel,
+      scriptCount: scripts.length,
+      parentChain: scripts.map((s) => !!s.parentNode),
+    });
+  }
   for (const old of scripts) {
     const fresh = document.createElement("script");
     // Copy attributes (type, src, async, defer, …)
@@ -108,7 +121,35 @@ function executeScripts(root: Element): void {
       fresh.setAttribute(attr.name, attr.value);
     }
     fresh.textContent = old.textContent;
-    old.parentNode?.replaceChild(fresh, old);
+    // Force synchronous execution. Dynamically-inserted scripts
+    // default to async=true (per the HTML spec); we need them to run
+    // IN ORDER and SYNCHRONOUSLY so that scene scripts can call
+    // gamut.registerTimeline() in the same tick as the mount, before
+    // the runtime fires its first hf:tick on the scene. Setting
+    // async=false on a no-src script flips this.
+    fresh.async = false;
+    const parent = old.parentNode;
+    if (parent) {
+      old.remove();
+      parent.appendChild(fresh);
+    }
+    // Belt + braces: also execute the script body directly via
+    // indirect-eval. Inline classic scripts injected via DOM
+    // sometimes get skipped by the browser when multiple scenes
+    // mount in the same tick (observed: only the first scene's
+    // script runs). Indirect eval guarantees execution at this
+    // exact point. The DOM-insertion path above stays so the
+    // script tag is visible in dev tools.
+    const body = old.textContent ?? "";
+    if (body.trim() && !old.getAttribute("src")) {
+      try {
+        // Indirect eval (avoids local scope, runs in global scope).
+        // eslint-disable-next-line no-new-func
+        (0, eval)(body);
+      } catch (e) {
+        console.error(`[gamut sceneMount ${debugLabel}] script error:`, e);
+      }
+    }
   }
 }
 

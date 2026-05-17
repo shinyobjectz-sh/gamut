@@ -10,7 +10,7 @@
 import { GamutDoc } from "./elements/GamutDoc";
 import { GmDataElement } from "./elements/DataElement";
 import { injectRuntimeStyle } from "./style";
-import { onReady, onTick } from "./events";
+import { onReady, onTick, registerTimeline } from "./events";
 
 /**
  * Idempotent registration. Calling more than once is safe — the
@@ -26,7 +26,13 @@ export function register(): void {
   if (typeof customElements === "undefined") return;
   injectRuntimeStyle();
   if (typeof window !== "undefined") {
-    (window as any).gamut = (window as any).gamut ?? { onReady, onTick };
+    const existing = (window as any).gamut;
+    (window as any).gamut = {
+      ...(existing ?? {}),
+      onReady,
+      onTick,
+      registerTimeline,
+    };
   }
   define("gm-doc", GamutDoc);
   // Each data element needs its own constructor — customElements
