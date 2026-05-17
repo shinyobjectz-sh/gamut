@@ -278,6 +278,29 @@ describe("lintDocument", () => {
     expect(findings.some((f) => f.code === "dangling-composition-ref")).toBe(true);
   });
 
+  test("flags duplicate ids across the gm-doc subtree", async () => {
+    const html = wrap(`<gm-doc fps="30" resolution="1920x1080" aspect="16:9">
+      <gm-asset id="hero" kind="video" src="hero.mp4"></gm-asset>
+      <gm-timeline id="t" duration="5s">
+        <gm-track id="track-a" z="0">
+          <gm-clip id="hero" asset="hero" start="0s" duration="2s"></gm-clip>
+          <gm-clip id="hero" asset="hero" start="2s" duration="2s"></gm-clip>
+        </gm-track>
+        <gm-track id="track-a" z="1"></gm-track>
+      </gm-timeline>
+    </gm-doc>`);
+    const doc = parseDocument(html);
+    const findings = await lintDocument(doc);
+    // 'hero' is duplicated across gm-asset and two gm-clip items (3 total).
+    const dupHero = findings.find((f) => f.code === "duplicate-element-id" && f.message.includes('id="hero"'));
+    expect(dupHero).toBeDefined();
+    expect(dupHero?.message).toContain("3 times");
+    // track-a is duplicated; duplicate-track-id error already fires, but the
+    // duplicate-element-id warning should also flag it.
+    const dupTrack = findings.find((f) => f.code === "duplicate-element-id" && f.message.includes('id="track-a"'));
+    expect(dupTrack).toBeDefined();
+  });
+
   test("file-existence check is wired", async () => {
     const html = wrap(`<gm-doc fps="30" resolution="1920x1080" aspect="16:9">
       <gm-asset id="x" kind="video" src="missing.mp4"></gm-asset>

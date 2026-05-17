@@ -35,6 +35,7 @@ export async function lintDocument(
   lintAssets(doc, findings);
   lintCompositions(doc, findings);
   lintTimeline(doc, findings);
+  lintDuplicateIds(doc, findings);
 
   // File-existence checks are async; do them in a second pass.
   if (opts.fileExists) {
@@ -42,6 +43,48 @@ export async function lintDocument(
   }
 
   return findings;
+}
+
+/**
+ * Walk every element with an `id=` attribute inside the gm-doc
+ * subtree and report duplicates. HTML spec requires unique ids
+ * across a document — duplicates make `getElementById` /
+ * `querySelector("[id=…]")` return the first match silently,
+ * which masks bugs. Concat in particular tends to produce this
+ * (each input may have its own scene id="hello").
+ *
+ * Findings are warnings (not errors) because the browser tolerates
+ * duplicates — the lookup just becomes ambiguous. The CLI's
+ * gamut move/split commands rely on unique ids, so the agent will
+ * usually want to fix them, but won't break the render.
+ */
+function lintDuplicateIds(doc: GamutDoc, out: LintFinding[]): void {
+  const seen = new Map<string, string[]>();
+  const add = (id: string | undefined, where: string) => {
+    if (!id) return;
+    if (!seen.has(id)) seen.set(id, []);
+    seen.get(id)!.push(where);
+  };
+
+  for (const a of doc.assets) add(a.id, `gm-asset`);
+  for (const c of doc.compositions) add(c.id, `gm-composition`);
+  add(doc.timeline.id, `gm-timeline`);
+  for (const t of doc.timeline.tracks) {
+    add(t.id, `gm-track`);
+    for (const item of t.items) {
+      add(item.id, `gm-${item.kind}`);
+    }
+  }
+
+  for (const [id, locations] of seen) {
+    if (locations.length <= 1) continue;
+    out.push({
+      severity: "warning",
+      code: "duplicate-element-id",
+      message: `id="${id}" appears ${locations.length} times across ${locations.join(", ")} — HTML spec requires unique ids`,
+      at: `[id=${id}]`,
+    });
+  }
 }
 
 function lintAssets(doc: GamutDoc, out: LintFinding[]): void {

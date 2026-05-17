@@ -95,6 +95,13 @@ interface TrackItemBase extends VisualAttrs {
   start: string;
   /** Required when no other duration source (e.g. clip in/out). */
   duration?: string;
+  /**
+   * Optional `id=` attribute the author wrote on the source element.
+   * Used by the CLI's gamut move/split commands to find items by
+   * stable identity. The linter cross-checks these against every
+   * other id in the gm-doc subtree for HTML-spec uniqueness.
+   */
+  id?: string;
 }
 
 export interface Clip extends TrackItemBase {

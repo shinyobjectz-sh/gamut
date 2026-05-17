@@ -13,6 +13,8 @@ import { createPlayhead, type Playhead } from "../playhead";
 import { AudioMixer } from "../audioMixer";
 import { mountScene, tickScene, type SceneMount } from "../sceneMount";
 import { mountClip, type ClipMount } from "../clipMount";
+import { mountInclude } from "../includeMount";
+import { mountShader } from "../shaderMount";
 import { createAdjustmentApplicator, type AdjustmentApplicator } from "../adjustmentMount";
 import { injectRuntimeStyle } from "../style";
 import type {
@@ -60,11 +62,17 @@ export class GamutDoc extends HTMLElement {
       return;
     }
     this.assetById = new Map(this.resolved.assets.map((a) => [a.id, a]));
-    this.buildChrome();
+    // Embedded instances (mounted by <gm-include>) skip chrome and
+    // skip the rAF playhead — the parent doc drives their playhead
+    // via tick() so they stay in sync. The embedded doc still
+    // builds its own stage + viewport + adjustments + mixer so its
+    // tracks render in isolation.
+    const embedded = this.hasAttribute("data-embedded");
+    if (!embedded) this.buildChrome();
     this.buildStage();
     this.scaleViewport();
     this.mixer = new AudioMixer({ fps: this.resolved.fps });
-    this.attachPlayhead();
+    if (!embedded) this.attachPlayhead();
     this.refresh(0);
     this.installResizeObserver();
   }
@@ -209,14 +217,21 @@ export class GamutDoc extends HTMLElement {
         itemIdx++;
         if (item.kind === "adjustment" && within) activeAdjustments.push(item);
         if (item.kind === "audio" && within) activeAudio.push(item);
-        if (item.kind !== "scene" && item.kind !== "clip") continue;
+        if (item.kind !== "scene" && item.kind !== "clip" && item.kind !== "include" && item.kind !== "shader") continue;
         if (within) {
           seen.add(key);
           if (!this.mounts.has(key) && !this.pending.has(key)) {
             this.spawnMount(track, item, zBase + itemIdx, key);
           }
           const m = this.mounts.get(key);
-          m?.tick?.(frame, this.resolved.fps, this.playhead?.playing ?? false);
+          if (item.kind === "include") {
+            // Includes get the LOCAL frame so the embedded gm-doc runs
+            // its own timeline from 0..its-own-duration.
+            const local = frame - item.startFrame;
+            m?.tick?.(local, this.resolved.fps, this.playhead?.playing ?? false);
+          } else {
+            m?.tick?.(frame, this.resolved.fps, this.playhead?.playing ?? false);
+          }
         }
       }
     }
@@ -290,7 +305,68 @@ export class GamutDoc extends HTMLElement {
         tick: (frame, fps, playing) => mount.tick(frame, fps, playing),
       };
       this.mounts.set(key, itemMount);
+    } else if (item.kind === "shader") {
+      this.pending.add(key);
+      void mountShader(item, {
+        viewport: this.viewport,
+        baseUrl: this.baseHrefForRelativeFetches(),
+        zIndex,
+      }).then((mount) => {
+        this.pending.delete(key);
+        const currentFrame = this.playhead?.frame ?? 0;
+        if (currentFrame < item.startFrame || currentFrame >= item.endFrame) {
+          mount.cleanup();
+          return;
+        }
+        const itemMount: ItemMount = {
+          cleanup: () => mount.cleanup(),
+          tick: (globalFrame, fps, playing) => mount.tick(globalFrame, fps, playing),
+        };
+        this.mounts.set(key, itemMount);
+      }).catch(() => {
+        this.pending.delete(key);
+      });
+    } else if (item.kind === "include") {
+      this.pending.add(key);
+      void mountInclude(item, {
+        viewport: this.viewport,
+        baseUrl: this.baseHrefForRelativeFetches(),
+        zIndex,
+        compositionDecls: this.resolved.compositions,
+        ancestry: this.includeAncestry(),
+      }).then((mount) => {
+        this.pending.delete(key);
+        const currentFrame = this.playhead?.frame ?? 0;
+        if (currentFrame < item.startFrame || currentFrame >= item.endFrame) {
+          mount.cleanup();
+          return;
+        }
+        const itemMount: ItemMount = {
+          cleanup: () => mount.cleanup(),
+          tick: (localFrame, fps, playing) => mount.tick(localFrame, fps, playing),
+        };
+        this.mounts.set(key, itemMount);
+      }).catch(() => {
+        this.pending.delete(key);
+      });
     }
+  }
+
+  /**
+   * Walk up the DOM for any ancestor with data-include-ancestry,
+   * extract its URL set. Used to detect include cycles — if a
+   * child include's target URL is already in the ancestry stack,
+   * the include refuses to mount.
+   */
+  private includeAncestry(): Set<string> {
+    const out = new Set<string>();
+    const raw = this.getAttribute("data-include-ancestry");
+    if (raw) {
+      for (const url of raw.split("|")) {
+        if (url) out.add(url);
+      }
+    }
+    return out;
   }
 
   private baseHrefForRelativeFetches(): string {

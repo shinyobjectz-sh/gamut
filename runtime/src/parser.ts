@@ -140,6 +140,7 @@ function parseTrackItem(el: Element, opts: ParseOptions): TrackItem | null {
 function parseClip(el: Element): Clip {
   return {
     kind: "clip",
+    id: attrOpt(el, "id"),
     asset: attrRequired(el, "asset"),
     start: attrRequired(el, "start"),
     duration: attrOpt(el, "duration"),
@@ -177,6 +178,7 @@ function parseScene(el: Element): Scene {
 function parseAudio(el: Element): AudioCue {
   return {
     kind: "audio",
+    id: attrOpt(el, "id"),
     asset: attrRequired(el, "asset"),
     start: attrRequired(el, "start"),
     duration: attrRequired(el, "duration"),
@@ -194,6 +196,7 @@ function parseShader(el: Element): Shader {
   const src = attrOpt(el, "src");
   return {
     kind: "shader",
+    id: attrOpt(el, "id"),
     lang: attrRequired(el, "lang"),
     start: attrRequired(el, "start"),
     duration: attrRequired(el, "duration"),
@@ -206,6 +209,7 @@ function parseShader(el: Element): Shader {
 function parseAdjustment(el: Element): Adjustment {
   return {
     kind: "adjustment",
+    id: attrOpt(el, "id"),
     filter: attrRequired(el, "filter"),
     start: attrRequired(el, "start"),
     duration: attrRequired(el, "duration"),
@@ -228,6 +232,7 @@ function parseInclude(el: Element): Include {
   }
   return {
     kind: "include",
+    id: attrOpt(el, "id"),
     start: attrRequired(el, "start"),
     duration: attrRequired(el, "duration"),
     ref,

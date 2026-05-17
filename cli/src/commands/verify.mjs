@@ -177,6 +177,24 @@ export async function verify(args) {
           at: `gm-scene[id=${sw.id}]`,
         });
       }
+      // Per-element fade-out check — catches the case where ONE
+      // named element (e.g. `.title`) ends invisible while others
+      // stay visible. The agent likely wrote gsap.to(...,{opacity:0})
+      // when they meant gsap.from(...).
+      for (const e of sampleEnd.elements) {
+        if (e.opacity >= 0.05) continue;
+        // Cross-reference against the start sample — only flag if the
+        // element started visible (so genuinely-decorative fades-to-0
+        // overlays aren't false positives).
+        const startMatch = sampleStart.elements.find((s) => s.key === e.key);
+        if (!startMatch || startMatch.opacity < 0.05) continue;
+        findings.push({
+          severity: "warning",
+          code: "subject-ends-invisible",
+          message: `scene '${sw.id}': element ${e.selector} ends at opacity ${e.opacity.toFixed(2)} (started visible at ${startMatch.opacity.toFixed(2)} — likely a fade-out where a fade-in was intended)`,
+          at: `gm-scene[id=${sw.id}] ${e.selector}`,
+        });
+      }
       if (sample.rectSig === sampleStart.rectSig && sample.maxOpacity === sampleStart.maxOpacity) {
         findings.push({
           severity: "warning",
@@ -242,7 +260,9 @@ async function sampleSceneAfterMount(page, sceneId, startFrame, msAfterMount) {
   await page.waitForTimeout(Math.max(50, Math.round(msAfterMount)));
   return await page.evaluate((sid) => {
     const mount = document.querySelector(`.gm-scene-mount[data-scene-id="${sid}"]`);
-    if (!mount) return { mounted: false, contentLen: 0, visibleRects: 0, maxOpacity: 0, rectSig: "" };
+    if (!mount) {
+      return { mounted: false, contentLen: 0, visibleRects: 0, maxOpacity: 0, rectSig: "", elements: [] };
+    }
     // Only count visual elements (not <script>, <style>, <link>, <meta>
     // etc. — these always have getComputedStyle.opacity === '1' and
     // confuse the maxOpacity check).
@@ -251,17 +271,39 @@ async function sampleSceneAfterMount(page, sceneId, startFrame, msAfterMount) {
       (el) => !NON_VISUAL.has(el.tagName),
     );
     if (all.length === 0) {
-      return { mounted: true, contentLen: mount.innerHTML.length, visibleRects: 0, maxOpacity: 0, rectSig: "" };
+      return { mounted: true, contentLen: mount.innerHTML.length, visibleRects: 0, maxOpacity: 0, rectSig: "", elements: [] };
     }
+    // Build a stable selector for each element so we can identify
+    // per-element fade-out bugs in the findings report. Prefer id,
+    // then tag+class, then nth-of-type within the mount.
+    const selectorFor = (el) => {
+      if (el.id) return `#${el.id}`;
+      const cls = el.classList.length > 0 ? "." + Array.from(el.classList).join(".") : "";
+      if (cls) return `${el.tagName.toLowerCase()}${cls}`;
+      const siblings = Array.from(el.parentElement?.children ?? []).filter((s) => s.tagName === el.tagName);
+      const idx = siblings.indexOf(el) + 1;
+      return `${el.tagName.toLowerCase()}:nth-of-type(${idx})`;
+    };
     let visible = 0;
     let maxOp = 0;
     const sigs = [];
+    const elements = [];
     for (const el of all) {
       const r = el.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) visible++;
       const op = Number(getComputedStyle(el).opacity);
       if (op > maxOp) maxOp = op;
       sigs.push(`${Math.round(r.x)},${Math.round(r.y)},${Math.round(r.width)}x${Math.round(r.height)},${op.toFixed(2)}`);
+      elements.push({
+        selector: selectorFor(el),
+        opacity: op,
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+        // Identifying-token used to match the same element across
+        // start/mid/end samples. Defaults to selector but falls back
+        // to a position-in-tree string when selectors collide.
+        key: selectorFor(el),
+      });
     }
     return {
       mounted: true,
@@ -269,6 +311,7 @@ async function sampleSceneAfterMount(page, sceneId, startFrame, msAfterMount) {
       visibleRects: visible,
       maxOpacity: maxOp,
       rectSig: sigs.join("|"),
+      elements,
     };
   }, sceneId);
 }

@@ -13,6 +13,7 @@ import { existsSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { startDevServer } from "../devServer.mjs";
 import { flag, hasFlag } from "../args.mjs";
+import { renderAudio } from "../audioRender.mjs";
 
 export async function render(args) {
   const file = args[0];
@@ -62,6 +63,7 @@ export async function render(args) {
   }
 
   let code = 0;
+  let audioOut = null;
   try {
     const url = `http://localhost:${server.config.server.port}/${compFile}`;
     console.log(`gamut render: loading ${url}`);
@@ -89,11 +91,37 @@ export async function render(args) {
         })(),
       };
     });
+    // Pull the resolved IR out of the live runtime so we can mix audio
+    // in Node using the same envelope math the browser mixer uses.
+    const resolvedDoc = await probe.evaluate(() => {
+      const d = document.querySelector("gm-doc");
+      return d.resolved ?? null;
+    });
     await probe.close();
 
     const renderW = Math.round(meta.resolution.width * scale);
     const renderH = Math.round(meta.resolution.height * scale);
     console.log(`              fps=${meta.fps} frames=${meta.totalFrames} → ${renderW}×${renderH} → ${outPath}`);
+
+    // Render audio in parallel with the video setup. The WAV is read
+    // by ffmpeg below as a second input alongside the PNG stream.
+    if (resolvedDoc) {
+      try {
+        audioOut = await renderAudio({
+          resolvedDoc,
+          compDir,
+          totalFrames: meta.totalFrames,
+          fps: meta.fps,
+        });
+        if (audioOut) {
+          console.log(`              audio mixed → ${audioOut.wavPath}`);
+        } else {
+          console.log(`              (no audio cues — silent render)`);
+        }
+      } catch (e) {
+        console.warn(`gamut render: audio mix failed (${e.message ?? e}); proceeding with silent video.`);
+      }
+    }
 
     // Use Playwright's fake clock so wall time advances deterministically.
     const context = await browser.newContext({ viewport: { width: renderW, height: renderH } });
@@ -110,18 +138,34 @@ export async function render(args) {
     await stage.waitFor({ state: "attached", timeout: 30000 });
 
     // Spawn ffmpeg: read PNG byte stream from stdin, encode to MP4.
+    // When audio is available, add the pre-mixed WAV as a second
+    // input and encode it as AAC alongside the video stream.
     const ffArgs = [
       "-y",
       "-loglevel", "warning",
       "-f", "image2pipe",
       "-framerate", String(meta.fps),
       "-i", "-",
+    ];
+    if (audioOut) {
+      ffArgs.push("-i", audioOut.wavPath);
+    }
+    ffArgs.push(
       "-c:v", "libx264",
       "-pix_fmt", "yuv420p",
       "-vf", `scale=${renderW}:${renderH}:flags=lanczos`,
+    );
+    if (audioOut) {
+      ffArgs.push(
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-shortest",
+      );
+    }
+    ffArgs.push(
       "-movflags", "+faststart",
       outPath,
-    ];
+    );
     const ff = spawn("ffmpeg", ffArgs, { stdio: ["pipe", "inherit", "inherit"] });
     ff.on("error", (err) => {
       if (err.code === "ENOENT") {
@@ -174,6 +218,7 @@ export async function render(args) {
   } finally {
     await browser.close();
     await server.close();
+    if (audioOut) await audioOut.cleanupTmp();
   }
 
   return code;
