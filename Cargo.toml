@@ -73,6 +73,10 @@ rsmpeg = { version = "0.18", features = ["ffmpeg8", "link_system_ffmpeg"] }
 symphonia = { version = "0.5", features = ["all"] }
 rubato = "0.16"
 
+# FFT for spectral-flux onset detection in `gamut query --on-beat`. Pure
+# Rust, no FFI; matches numpy/librosa's RFFT for our window sizes.
+rustfft = "6"
+
 # CLI argument parsing. Used by the single `gamut` binary for subcommand
 # dispatch (render, verify, query, shader).
 clap = { version = "4", features = ["derive"] }

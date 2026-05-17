@@ -10,10 +10,12 @@
 //!
 //! See epic wb-q4a6 and phase wb-k85o for the broader plan.
 
+pub mod beat;
 pub mod pixels;
 pub mod scene_graph;
 pub mod snapshot;
 
+pub use beat::{check as on_beat, events_from_composition, CompositionEvent, OnBeatResult, ScoredEvent};
 pub use pixels::{
     banding, color_at, color_in, contrast, BandingResult, ColorAtResult, ColorInResult,
     ContrastResult, FramePixels,

@@ -9,8 +9,9 @@
 
 use clap::{Parser, Subcommand};
 use gamut::query::{
-    banding, bbox_of, color_at, color_in, contrast, in_safe_area, transform_inherits,
-    visibility_of, FramePixels, FrameSnapshot, Rect, VisibilityVerdict,
+    banding, bbox_of, color_at, color_in, contrast, events_from_composition, in_safe_area,
+    on_beat, transform_inherits, visibility_of, FramePixels, FrameSnapshot, Rect,
+    ScoredEvent, VisibilityVerdict,
 };
 use gamut::render_offline::{render_composition, Composition};
 use gamut::verify::{verify, Level};
@@ -99,6 +100,15 @@ enum Cmd {
         /// Banding-detection on a region. Format: `x,y,w,h`.
         #[arg(long, value_name = "X,Y,W,H")]
         banding: Option<String>,
+        /// Detect onsets in an audio file and score every composition event
+        /// (scene starts, motion start_at, audio cue starts) against the
+        /// nearest onset. Argument is the audio file path.
+        #[arg(long, value_name = "AUDIO")]
+        on_beat: Option<PathBuf>,
+        /// Tolerance in ms for `--on-beat` event-vs-onset alignment.
+        /// Default 33ms (= one frame at 30fps).
+        #[arg(long, default_value_t = 33, requires = "on_beat")]
+        tolerance_ms: u32,
         /// Output the FrameSnapshot itself as JSON (debug aid for agents).
         #[arg(long)]
         snapshot: bool,
@@ -144,6 +154,8 @@ fn main() -> ExitCode {
             contrast: contrast_arg,
             contrast_threshold,
             banding: banding_arg,
+            on_beat: on_beat_arg,
+            tolerance_ms,
             snapshot,
             json: _json,
         } => run_query(QueryArgs {
@@ -160,6 +172,8 @@ fn main() -> ExitCode {
             contrast: contrast_arg,
             contrast_threshold,
             banding: banding_arg,
+            on_beat: on_beat_arg,
+            tolerance_ms,
             snapshot,
         }),
         Cmd::Shader { op: ShaderOp::Validate { .. } } => {
@@ -307,6 +321,17 @@ enum QueryEntry {
         diversity: f32,
         exec_ms: u128,
     },
+    OnBeat {
+        ok: bool,
+        aligned: usize,
+        total: usize,
+        worst_delta_ms: u32,
+        failed: Vec<String>,
+        tolerance_ms: u32,
+        onset_count: usize,
+        events: Vec<ScoredEvent>,
+        exec_ms: u128,
+    },
     Snapshot {
         node_count: usize,
         exec_ms: u128,
@@ -327,6 +352,8 @@ struct QueryArgs {
     contrast: Option<String>,
     contrast_threshold: f32,
     banding: Option<String>,
+    on_beat: Option<PathBuf>,
+    tolerance_ms: u32,
     snapshot: bool,
 }
 
@@ -368,11 +395,13 @@ fn run_query(args: QueryArgs) -> ExitCode {
         || args.color_in.is_some()
         || args.contrast.is_some()
         || args.banding.is_some()
+        || args.on_beat.is_some()
         || args.snapshot;
     if !any_query {
         eprintln!(
             "no query ops provided. one of: --bbox / --visible / --in-safe-area / \
-             --transform-inherits / --color-at / --color-in / --contrast / --banding / --snapshot"
+             --transform-inherits / --color-at / --color-in / --contrast / --banding / \
+             --on-beat / --snapshot"
         );
         return ExitCode::from(3);
     }
@@ -541,6 +570,42 @@ fn run_query(args: QueryArgs) -> ExitCode {
             diversity: r.diversity,
             exec_ms: t.elapsed().as_millis(),
         });
+    }
+    if let Some(audio) = args.on_beat.as_ref() {
+        let t = Instant::now();
+        let audio_path = if audio.is_absolute() {
+            audio.clone()
+        } else {
+            // Resolve relative paths against the composition's root dir so
+            // `--on-beat assets/music.mp3` works from any cwd.
+            let resolved = root_dir.join(audio);
+            if resolved.exists() {
+                resolved
+            } else {
+                audio.clone()
+            }
+        };
+        let events = events_from_composition(&comp);
+        match on_beat(&audio_path, &events, args.tolerance_ms) {
+            Ok(r) => {
+                if r.ok { passed += 1 } else { failed += 1 }
+                entries.push(QueryEntry::OnBeat {
+                    ok: r.ok,
+                    aligned: r.aligned,
+                    total: r.total,
+                    worst_delta_ms: r.worst_delta_ms,
+                    failed: r.failed,
+                    tolerance_ms: r.tolerance_ms,
+                    onset_count: r.onset_count,
+                    events: r.events,
+                    exec_ms: t.elapsed().as_millis(),
+                });
+            }
+            Err(e) => {
+                eprintln!("--on-beat: {e}");
+                return ExitCode::from(3);
+            }
+        }
     }
     if args.snapshot {
         let t = Instant::now();
