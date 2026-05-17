@@ -170,6 +170,12 @@ enum Cmd {
         #[command(subcommand)]
         op: ShaderOp,
     },
+    /// Screenplay tools — parse a Fountain (.fountain) file into a
+    /// structured AST that the storyboard/velocity proposers consume.
+    Screenplay {
+        #[command(subcommand)]
+        op: ScreenplayOp,
+    },
 }
 
 #[derive(Subcommand)]
@@ -178,6 +184,18 @@ enum ShaderOp {
     Validate {
         /// Path to the WGSL source.
         path: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScreenplayOp {
+    /// Parse a `.fountain` screenplay and emit JSON to stdout.
+    Parse {
+        /// Path to the Fountain source file.
+        path: PathBuf,
+        /// Pretty-print the emitted JSON. Default: compact.
+        #[arg(long)]
+        pretty: bool,
     },
 }
 
@@ -251,6 +269,41 @@ fn main() -> ExitCode {
         Cmd::Shader { op: ShaderOp::Validate { .. } } => {
             eprintln!("gamut shader: not yet implemented — tracked at wb-so23 (Phase 7a).");
             ExitCode::from(3)
+        }
+        Cmd::Screenplay { op: ScreenplayOp::Parse { path, pretty } } => {
+            run_screenplay_parse(path, pretty)
+        }
+    }
+}
+
+fn run_screenplay_parse(path: PathBuf, pretty: bool) -> ExitCode {
+    let src = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("read {}: {e}", path.display());
+            return ExitCode::from(2);
+        }
+    };
+    let screenplay = match fountain::parse(&src) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("parse {}: {e}", path.display());
+            return ExitCode::from(2);
+        }
+    };
+    let json = if pretty {
+        serde_json::to_string_pretty(&screenplay)
+    } else {
+        serde_json::to_string(&screenplay)
+    };
+    match json {
+        Ok(s) => {
+            println!("{s}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("serialize: {e}");
+            ExitCode::from(2)
         }
     }
 }

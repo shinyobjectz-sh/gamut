@@ -1190,6 +1190,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fountain"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1248,6 +1257,7 @@ dependencies = [
  "blitz-traits",
  "bytemuck",
  "clap",
+ "fountain",
  "image",
  "kurbo",
  "peniko",

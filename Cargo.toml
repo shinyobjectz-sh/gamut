@@ -84,6 +84,11 @@ rustfft = "6"
 shady = { path = "../shady" }
 bytemuck = { version = "1", features = ["derive"] }
 
+# Fountain screenplay parser. Feeds `gamut screenplay parse` and the
+# downstream velocity / storyboard proposers per the screenplay-to-MP4
+# epic (wb-iv3c). Path-dep — same monorepo.
+fountain = { path = "../fountain" }
+
 # Note on blur: we tried `imageproc::filter::gaussian_blur_f32`, but
 # imageproc ≥0.26 requires `image ^0.25.8` while blitz-dom 0.3.0-alpha.3
 # pins `image = "=0.25.6"`. No version of imageproc resolves under that
