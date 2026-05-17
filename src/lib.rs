@@ -30,7 +30,21 @@
 
 pub mod audio;
 pub mod motion;
+pub mod query;
 pub mod render;
 pub mod render_offline;
 pub mod verify;
 pub mod video;
+
+/// Crate-internal test plumbing. Not exposed.
+#[cfg(test)]
+pub(crate) mod test_utils {
+    use std::sync::{LazyLock, Mutex};
+
+    /// Process-wide mutex serializing Blitz `HtmlDocument` construction
+    /// during tests. Parley's font registration uses global state that
+    /// races when many tests build documents in parallel; the mutex makes
+    /// each test's `load_html_with_base` / `FrameSnapshot::at` block its
+    /// peers. Cost is negligible (one cheap lock per test entry).
+    pub static BLITZ_GUARD: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+}

@@ -222,8 +222,14 @@ fn pixels_are_uniform(pixels: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::render_offline::{Composition, MotionSpec, SceneSpec};
+    use crate::test_utils::BLITZ_GUARD;
     use animato::Easing;
     use std::path::PathBuf;
+
+    fn verify_serial(comp: &Composition, root_dir: &Path, deep: bool) -> Vec<Finding> {
+        let _g = BLITZ_GUARD.lock().unwrap();
+        verify(comp, root_dir, deep)
+    }
 
     fn write_scene(dir: &Path, name: &str, body: &str) {
         std::fs::create_dir_all(dir).unwrap();
@@ -246,7 +252,7 @@ mod tests {
             }],
             audio_cues: vec![],
         };
-        let findings = verify(&comp, Path::new("/tmp"), false);
+        let findings = verify_serial(&comp, Path::new("/tmp"), false);
         assert!(findings.iter().any(|f| f.level == Level::Error
             && f.message.contains("not found")));
     }
@@ -271,7 +277,7 @@ mod tests {
             }],
             audio_cues: vec![],
         };
-        let findings = verify(&comp, &tmp, false);
+        let findings = verify_serial(&comp, &tmp, false);
         assert!(findings.iter().any(|f| f.level == Level::Error
             && f.message.contains("matched no elements")));
     }
@@ -296,7 +302,7 @@ mod tests {
             }],
             audio_cues: vec![],
         };
-        let findings = verify(&comp, &tmp, false);
+        let findings = verify_serial(&comp, &tmp, false);
         assert!(findings.iter().any(|f| f.level == Level::Warning
             && f.message.contains("opacity:0")));
     }
@@ -313,7 +319,7 @@ mod tests {
             }],
             audio_cues: vec![],
         };
-        let findings = verify(&comp, &tmp, false);
+        let findings = verify_serial(&comp, &tmp, false);
         assert!(findings.iter().any(|f| f.level == Level::Error
             && f.message.contains("ends at frame")));
     }

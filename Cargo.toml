@@ -68,6 +68,11 @@ rubato = "0.16"
 # dispatch (render, verify, query, shader).
 clap = { version = "4", features = ["derive"] }
 
+# Small, fast non-cryptographic hash for FrameSnapshot's `semantic_id` field
+# (stable cross-run node addressing — xxhash64 of role + accessible name +
+# tag-path-from-root).
+twox-hash = "1"
+
 [[bin]]
 name = "gamut"
 path = "src/bin/gamut.rs"
