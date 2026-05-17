@@ -9,7 +9,8 @@
 
 use clap::{Parser, Subcommand};
 use gamut::query::{
-    bbox_of, in_safe_area, transform_inherits, visibility_of, FrameSnapshot, VisibilityVerdict,
+    banding, bbox_of, color_at, color_in, contrast, in_safe_area, transform_inherits,
+    visibility_of, FramePixels, FrameSnapshot, Rect, VisibilityVerdict,
 };
 use gamut::render_offline::{render_composition, Composition};
 use gamut::verify::{verify, Level};
@@ -79,6 +80,25 @@ enum Cmd {
         /// (catches the wb-b53k painter bug pattern).
         #[arg(long)]
         transform_inherits: Option<String>,
+        /// Sample one pixel's color. Format: `x,y`.
+        #[arg(long, value_name = "X,Y")]
+        color_at: Option<String>,
+        /// Check that an element's mean color is within ΔE of a target.
+        /// Format: `<selector>=<hex>` (e.g. `#headline=#ffffff`).
+        #[arg(long, value_name = "SEL=HEX")]
+        color_in: Option<String>,
+        /// CIEDE2000 max ΔE for `--color-in`. Default 5.
+        #[arg(long, default_value_t = 5.0, requires = "color_in")]
+        max_de: f32,
+        /// WCAG contrast-ratio check on a selector vs its surround ring.
+        #[arg(long)]
+        contrast: Option<String>,
+        /// Contrast threshold (default 4.5 = WCAG AA normal text).
+        #[arg(long, default_value_t = 4.5, requires = "contrast")]
+        contrast_threshold: f32,
+        /// Banding-detection on a region. Format: `x,y,w,h`.
+        #[arg(long, value_name = "X,Y,W,H")]
+        banding: Option<String>,
         /// Output the FrameSnapshot itself as JSON (debug aid for agents).
         #[arg(long)]
         snapshot: bool,
@@ -118,9 +138,30 @@ fn main() -> ExitCode {
             in_safe_area: safe_sel,
             inset,
             transform_inherits: xform_sel,
+            color_at: color_at_arg,
+            color_in: color_in_arg,
+            max_de,
+            contrast: contrast_arg,
+            contrast_threshold,
+            banding: banding_arg,
             snapshot,
             json: _json,
-        } => run_query(comp, at, bbox, visible, safe_sel, inset, xform_sel, snapshot),
+        } => run_query(QueryArgs {
+            comp,
+            at,
+            bbox,
+            visible,
+            safe_sel,
+            inset,
+            xform_sel,
+            color_at: color_at_arg,
+            color_in: color_in_arg,
+            max_de,
+            contrast: contrast_arg,
+            contrast_threshold,
+            banding: banding_arg,
+            snapshot,
+        }),
         Cmd::Shader { op: ShaderOp::Validate { .. } } => {
             eprintln!("gamut shader: not yet implemented — tracked at wb-so23 (Phase 7a).");
             ExitCode::from(3)
@@ -235,10 +276,58 @@ enum QueryEntry {
         affected_ancestors: Vec<usize>,
         exec_ms: u128,
     },
+    ColorAt {
+        ok: bool,
+        x: i32,
+        y: i32,
+        color: Option<[u8; 4]>,
+        hex: Option<String>,
+        exec_ms: u128,
+    },
+    ColorIn {
+        ok: bool,
+        selector: String,
+        mean: Option<[u8; 4]>,
+        delta_e: Option<f32>,
+        target: String,
+        max_de: f32,
+        exec_ms: u128,
+    },
+    Contrast {
+        ok: bool,
+        selector: String,
+        ratio: Option<f32>,
+        threshold: f32,
+        exec_ms: u128,
+    },
+    Banding {
+        ok: bool,
+        unique_colors: usize,
+        sampled_rows: u32,
+        diversity: f32,
+        exec_ms: u128,
+    },
     Snapshot {
         node_count: usize,
         exec_ms: u128,
     },
+}
+
+struct QueryArgs {
+    comp: PathBuf,
+    at: String,
+    bbox: Option<String>,
+    visible: Option<String>,
+    safe_sel: Option<String>,
+    inset: f32,
+    xform_sel: Option<String>,
+    color_at: Option<String>,
+    color_in: Option<String>,
+    max_de: f32,
+    contrast: Option<String>,
+    contrast_threshold: f32,
+    banding: Option<String>,
+    snapshot: bool,
 }
 
 #[derive(Serialize)]
@@ -248,32 +337,21 @@ struct QuerySummary {
     total_ms: u128,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_query(
-    comp_path: PathBuf,
-    at: String,
-    bbox_sel: Option<String>,
-    visible_sel: Option<String>,
-    safe_sel: Option<String>,
-    inset: f32,
-    xform_sel: Option<String>,
-    emit_snapshot: bool,
-) -> ExitCode {
+fn run_query(args: QueryArgs) -> ExitCode {
     let total_start = Instant::now();
 
-    let (comp, root_dir) = match Composition::from_json_path(&comp_path) {
+    let (comp, root_dir) = match Composition::from_json_path(&args.comp) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("error loading {}: {e}", comp_path.display());
+            eprintln!("error loading {}: {e}", args.comp.display());
             return ExitCode::from(3);
         }
     };
 
-    // Default to the composition midpoint when no time is supplied.
-    let t_secs = if at.is_empty() {
+    let t_secs = if args.at.is_empty() {
         (comp.duration_frames as f32 / comp.fps as f32) / 2.0
     } else {
-        match parse_time(&at, comp.fps) {
+        match parse_time(&args.at, comp.fps) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("invalid --at: {e}");
@@ -282,38 +360,52 @@ fn run_query(
         }
     };
 
-    if bbox_sel.is_none()
-        && visible_sel.is_none()
-        && safe_sel.is_none()
-        && xform_sel.is_none()
-        && !emit_snapshot
-    {
+    let any_query = args.bbox.is_some()
+        || args.visible.is_some()
+        || args.safe_sel.is_some()
+        || args.xform_sel.is_some()
+        || args.color_at.is_some()
+        || args.color_in.is_some()
+        || args.contrast.is_some()
+        || args.banding.is_some()
+        || args.snapshot;
+    if !any_query {
         eprintln!(
-            "no query ops provided. pass at least one of: --bbox / --visible / --in-safe-area \
-             / --transform-inherits / --snapshot"
+            "no query ops provided. one of: --bbox / --visible / --in-safe-area / \
+             --transform-inherits / --color-at / --color-in / --contrast / --banding / --snapshot"
         );
         return ExitCode::from(3);
     }
 
+    // Build snapshot eagerly (cheap; no pixel render).
     let snap = FrameSnapshot::at(&comp, &root_dir, t_secs);
+    // Render pixels only if a pixel-touching op was requested.
+    let needs_pixels = args.color_at.is_some()
+        || args.color_in.is_some()
+        || args.contrast.is_some()
+        || args.banding.is_some();
+    let pixels: Option<FramePixels> = if needs_pixels {
+        FramePixels::at(&comp, &root_dir, t_secs)
+    } else {
+        None
+    };
 
     let mut entries: Vec<QueryEntry> = Vec::new();
     let mut passed = 0usize;
     let mut failed = 0usize;
 
-    if let Some(sel) = bbox_sel.as_deref() {
+    if let Some(sel) = args.bbox.as_deref() {
         let t = Instant::now();
         let r = bbox_of(&snap, sel);
-        let entry = QueryEntry::Bbox {
+        if r.ok { passed += 1 } else { failed += 1 }
+        entries.push(QueryEntry::Bbox {
             ok: r.ok,
             selector: r.selector,
             bbox: r.bbox,
             exec_ms: t.elapsed().as_millis(),
-        };
-        if r.ok { passed += 1 } else { failed += 1 }
-        entries.push(entry);
+        });
     }
-    if let Some(sel) = visible_sel.as_deref() {
+    if let Some(sel) = args.visible.as_deref() {
         let t = Instant::now();
         let verdict = visibility_of(&snap, sel);
         let ok = matches!(verdict, VisibilityVerdict::Visible);
@@ -325,9 +417,9 @@ fn run_query(
             exec_ms: t.elapsed().as_millis(),
         });
     }
-    if let Some(sel) = safe_sel.as_deref() {
+    if let Some(sel) = args.safe_sel.as_deref() {
         let t = Instant::now();
-        let r = in_safe_area(&snap, sel, inset);
+        let r = in_safe_area(&snap, sel, args.inset);
         if r.ok { passed += 1 } else { failed += 1 }
         entries.push(QueryEntry::InSafeArea {
             ok: r.ok,
@@ -338,7 +430,7 @@ fn run_query(
             exec_ms: t.elapsed().as_millis(),
         });
     }
-    if let Some(sel) = xform_sel.as_deref() {
+    if let Some(sel) = args.xform_sel.as_deref() {
         let t = Instant::now();
         let r = transform_inherits(&snap, sel);
         if r.ok { passed += 1 } else { failed += 1 }
@@ -349,9 +441,109 @@ fn run_query(
             exec_ms: t.elapsed().as_millis(),
         });
     }
-    if emit_snapshot {
+    if let Some(xy) = args.color_at.as_deref() {
         let t = Instant::now();
-        // Snapshot itself is the output — print it separately below.
+        let (x, y) = match parse_xy(xy) {
+            Some(p) => p,
+            None => {
+                eprintln!("invalid --color-at '{xy}', want 'x,y'");
+                return ExitCode::from(3);
+            }
+        };
+        let r = pixels
+            .as_ref()
+            .map(|p| color_at(p, x, y))
+            .unwrap_or(gamut::query::ColorAtResult { ok: false, color: None, hex: None });
+        if r.ok { passed += 1 } else { failed += 1 }
+        entries.push(QueryEntry::ColorAt {
+            ok: r.ok,
+            x,
+            y,
+            color: r.color,
+            hex: r.hex,
+            exec_ms: t.elapsed().as_millis(),
+        });
+    }
+    if let Some(spec) = args.color_in.as_deref() {
+        let t = Instant::now();
+        let (sel, target) = match spec.split_once('=') {
+            Some(p) => p,
+            None => {
+                eprintln!("invalid --color-in '{spec}', want '<selector>=#rrggbb'");
+                return ExitCode::from(3);
+            }
+        };
+        let r = pixels
+            .as_ref()
+            .map(|p| color_in(&snap, p, sel, target, args.max_de))
+            .unwrap_or(gamut::query::ColorInResult {
+                ok: false,
+                selector: sel.to_string(),
+                mean: None,
+                delta_e: None,
+                target: target.to_string(),
+                max_de: args.max_de,
+            });
+        if r.ok { passed += 1 } else { failed += 1 }
+        entries.push(QueryEntry::ColorIn {
+            ok: r.ok,
+            selector: r.selector,
+            mean: r.mean,
+            delta_e: r.delta_e,
+            target: r.target,
+            max_de: r.max_de,
+            exec_ms: t.elapsed().as_millis(),
+        });
+    }
+    if let Some(sel) = args.contrast.as_deref() {
+        let t = Instant::now();
+        let r = pixels
+            .as_ref()
+            .map(|p| contrast(&snap, p, sel, args.contrast_threshold))
+            .unwrap_or(gamut::query::ContrastResult {
+                ok: false,
+                selector: sel.to_string(),
+                ratio: None,
+                threshold: args.contrast_threshold,
+            });
+        if r.ok { passed += 1 } else { failed += 1 }
+        entries.push(QueryEntry::Contrast {
+            ok: r.ok,
+            selector: r.selector,
+            ratio: r.ratio,
+            threshold: r.threshold,
+            exec_ms: t.elapsed().as_millis(),
+        });
+    }
+    if let Some(rect) = args.banding.as_deref() {
+        let t = Instant::now();
+        let region = match parse_rect(rect) {
+            Some(r) => r,
+            None => {
+                eprintln!("invalid --banding '{rect}', want 'x,y,w,h'");
+                return ExitCode::from(3);
+            }
+        };
+        let r = pixels
+            .as_ref()
+            .map(|p| banding(p, region))
+            .unwrap_or(gamut::query::BandingResult {
+                ok: true,
+                unique_colors: 0,
+                sampled_rows: 0,
+                diversity: 1.0,
+            });
+        if r.ok { passed += 1 } else { failed += 1 }
+        entries.push(QueryEntry::Banding {
+            ok: r.ok,
+            unique_colors: r.unique_colors,
+            sampled_rows: r.sampled_rows,
+            diversity: r.diversity,
+            exec_ms: t.elapsed().as_millis(),
+        });
+    }
+    if args.snapshot {
+        let t = Instant::now();
         entries.push(QueryEntry::Snapshot {
             node_count: snap.nodes.len(),
             exec_ms: t.elapsed().as_millis(),
@@ -359,7 +551,7 @@ fn run_query(
     }
 
     let out = QueryOutput {
-        comp: comp_path.display().to_string(),
+        comp: args.comp.display().to_string(),
         t_secs: snap.t_secs,
         frame_index: snap.frame_index,
         queries: entries,
@@ -370,9 +562,7 @@ fn run_query(
         },
     };
 
-    if emit_snapshot {
-        // Emit the snapshot separately on stderr so callers wanting just it
-        // can `2>snapshot.json`. Result stays on stdout.
+    if args.snapshot {
         let snap_json = serde_json::to_string_pretty(&snap).expect("snapshot serialize");
         eprintln!("{snap_json}");
     }
@@ -384,6 +574,24 @@ fn run_query(
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn parse_xy(s: &str) -> Option<(i32, i32)> {
+    let (a, b) = s.split_once(',')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+fn parse_rect(s: &str) -> Option<Rect> {
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    Some(Rect {
+        x: parts[0].trim().parse().ok()?,
+        y: parts[1].trim().parse().ok()?,
+        w: parts[2].trim().parse().ok()?,
+        h: parts[3].trim().parse().ok()?,
+    })
 }
 
 fn run_verify(comp_path: PathBuf, deep: bool) -> ExitCode {

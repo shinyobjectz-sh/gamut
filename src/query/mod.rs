@@ -10,9 +10,14 @@
 //!
 //! See epic wb-q4a6 and phase wb-k85o for the broader plan.
 
+pub mod pixels;
 pub mod scene_graph;
 pub mod snapshot;
 
+pub use pixels::{
+    banding, color_at, color_in, contrast, BandingResult, ColorAtResult, ColorInResult,
+    ContrastResult, FramePixels,
+};
 pub use scene_graph::{
     bbox_of, in_safe_area, transform_inherits, visibility_of, BboxResult,
     SafeAreaResult, TransformInheritsResult,
