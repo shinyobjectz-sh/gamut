@@ -26,6 +26,12 @@ use std::time::Instant;
     long_about = None,
 )]
 struct Cli {
+    /// Force the CPU Vello backend even if a GPU adapter is available.
+    /// Default is to use GPU when present; CPU is the automatic fallback
+    /// for headless / no-adapter environments.
+    #[arg(long, global = true)]
+    cpu: bool,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -98,6 +104,9 @@ enum ShaderOp {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.cpu {
+        gamut::render::force_cpu();
+    }
     match cli.cmd {
         Cmd::Render { comp, out } => run_render(comp, out),
         Cmd::Verify { comp, deep } => run_verify(comp, deep),

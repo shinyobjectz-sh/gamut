@@ -19,9 +19,18 @@ blitz-dom = { version = "=0.3.0-alpha.3", default-features = false, features = [
 blitz-html = { version = "=0.3.0-alpha.3", default-features = false }
 blitz-paint = { version = "=0.3.0-alpha.3", default-features = false }
 blitz-traits = { version = "=0.3.0-alpha.3", default-features = false }
-# Vello-CPU renderer (no GPU adapter required — works in CI)
+# Vello renderers. GPU is default (anyrender_vello → wgpu → Metal/Vulkan).
+# CPU is the escape hatch for headless CI runners or systems without a GPU
+# adapter — selected automatically at runtime when wgpu fails to find one,
+# or via `gamut --cpu`.
 anyrender = "0.10"
+anyrender_vello = "0.10"
 anyrender_vello_cpu = "0.12"
+# Used to probe GPU adapter availability before constructing the Vello
+# renderer (avoids `pollster::block_on` panicking on headless CI).
+# Version pinned to match wgpu_context (transitive via anyrender_vello).
+wgpu = "28"
+pollster = "0.4"
 # Drawing primitives Blitz exposes through paint_scene
 peniko = "0.6"
 kurbo = "0.13"

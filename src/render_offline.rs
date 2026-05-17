@@ -37,7 +37,7 @@
 
 use crate::audio::{AudioCue, AudioMixer};
 use crate::motion::{MotionScene, PropertyName};
-use crate::render::{load_html_with_base, render_document_to_rgba};
+use crate::render::{load_html_with_base, Renderer};
 use crate::video::{Codec, RgbaFrame, VideoEncoder, VideoError};
 use animato::Easing;
 use blitz_html::HtmlDocument;
@@ -220,6 +220,11 @@ pub fn render_composition(
     //    cross-tick state between scenes.
     let mut scene_state: HashMap<usize, SceneRuntime> = HashMap::new();
 
+    // Long-lived renderer reused across all frames. Critical for GPU mode —
+    // constructing VelloImageRenderer per frame would pay the wgpu device
+    // init cost (~100ms) 480 times.
+    let mut renderer = Renderer::new(comp.width, comp.height);
+
     // 3. Walk each frame in order.
     let bg_pixels = vec![0u8; (comp.width * comp.height * 4) as usize];
     for frame in 0..comp.duration_frames {
@@ -234,7 +239,7 @@ pub fn render_composition(
                     .or_insert_with(|| build_scene_runtime(scene, root_dir, comp.width, comp.height));
                 runtime.motion.tick(local_t_secs, runtime.doc.as_mut());
                 runtime.doc.as_mut().resolve(0.0);
-                render_document_to_rgba(runtime.doc.as_mut(), comp.width, comp.height)
+                renderer.render(runtime.doc.as_mut())
             }
         };
         encoder.push_frame(&RgbaFrame::new(comp.width, comp.height, pixels))?;
