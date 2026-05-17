@@ -65,14 +65,31 @@ export async function verify(args) {
   const findings = [];
   const consoleErrors = [];
   const networkFails = [];
+  let meta = { scenes: [] };
 
   try {
-    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    // Install Playwright's fake clock on a fresh context so wall time
+    // advances deterministically as we step through the timeline.
+    // This makes verify see what viewers actually see at each frame
+    // for BOTH wall-clock GSAP and gamut.onTick-driven motion. Same
+    // technique the render command uses.
+    const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    await context.clock.install({ time: new Date(0) });
+    const page = await context.newPage();
     page.on("console", (msg) => {
       if (msg.type() === "error") consoleErrors.push(msg.text());
     });
     page.on("requestfailed", (req) => {
-      networkFails.push({ url: req.url(), failure: req.failure()?.errorText ?? "?" });
+      const f = req.failure();
+      const errText = f?.errorText ?? "?";
+      // ERR_ABORTED on media-type requests is expected during
+      // scrubbing — Chromium aborts in-flight range requests when
+      // a <video> element is removed or remounted across frames.
+      // Distinguish these from real failures.
+      if (errText === "net::ERR_ABORTED" && (req.resourceType() === "media" || req.resourceType() === "image")) {
+        return;
+      }
+      networkFails.push({ url: req.url(), failure: errText });
     });
     page.on("response", (res) => {
       if (res.status() === 404) {
@@ -89,7 +106,7 @@ export async function verify(args) {
       return doc && typeof doc.seekFrame === "function" && doc.totalFrames > 0;
     }, { timeout: timeoutMs });
 
-    const meta = await page.evaluate(() => {
+    meta = await page.evaluate(() => {
       const doc = document.querySelector("gm-doc");
       return {
         fps: doc.fps,
@@ -128,17 +145,52 @@ export async function verify(args) {
       });
     });
 
+    // Build chronological sample queue: three points per scene (start,
+    // mid, end-1). Walking in time order means the fake clock advances
+    // monotonically — wall-clock GSAP scenes get the correct elapsed
+    // time at each sample, AND gamut.onTick-driven scenes get the
+    // right per-frame state via the seekFrame call.
+    const sampleQueue = [];
     for (const sw of sceneWindows) {
-      // GSAP runs on its own wall clock — seekFrame() doesn't rewind
-      // it. To sample what viewers actually see at the scene's
-      // start/mid/end, we mount the scene (seek to start) then advance
-      // wall time by the matching number of milliseconds before
-      // sampling. This is slower than ideal but matches reality.
-      const sceneDurFrames = sw.endFrame - sw.startFrame;
-      const sceneDurMs = (sceneDurFrames / meta.fps) * 1000;
-      const sampleStart = await sampleSceneAfterMount(page, sw.id, sw.startFrame, 80);
-      const sample = await sampleSceneAfterMount(page, sw.id, sw.startFrame, sceneDurMs / 2);
-      const sampleEnd = await sampleSceneAfterMount(page, sw.id, sw.startFrame, sceneDurMs - 100);
+      sampleQueue.push({ sceneId: sw.id, frame: sw.startFrame, label: "start" });
+      sampleQueue.push({ sceneId: sw.id, frame: sw.midFrame, label: "mid" });
+      sampleQueue.push({ sceneId: sw.id, frame: Math.max(sw.startFrame, sw.endFrame - 1), label: "end" });
+    }
+    sampleQueue.sort((a, b) => a.frame - b.frame);
+
+    // Each scene gets its three samples filed back into samplesByScene[id].
+    const samplesByScene = new Map();
+    let lastFrame = 0;
+    for (const sp of sampleQueue) {
+      const deltaFrames = sp.frame - lastFrame;
+      if (deltaFrames > 0) {
+        // Advance both wall time and rAF callbacks in lockstep.
+        await page.clock.runFor(Math.round((deltaFrames / meta.fps) * 1000));
+      }
+      lastFrame = sp.frame;
+      await page.evaluate((f) => {
+        const doc = document.querySelector("gm-doc");
+        doc.pause();
+        doc.seekFrame(f);
+      }, sp.frame);
+      // Tiny wait so any synchronous tick handlers + microtasks settle
+      // before sampling. 50ms is small enough that wall-clock GSAP
+      // doesn't drift meaningfully between seek and sample.
+      await page.waitForTimeout(50);
+      const snapshot = await sampleSceneSnapshot(page, sp.sceneId);
+      let bucket = samplesByScene.get(sp.sceneId);
+      if (!bucket) {
+        bucket = {};
+        samplesByScene.set(sp.sceneId, bucket);
+      }
+      bucket[sp.label] = snapshot;
+    }
+
+    for (const sw of sceneWindows) {
+      const bucket = samplesByScene.get(sw.id) ?? {};
+      const sampleStart = bucket.start ?? emptySample();
+      const sample = bucket.mid ?? emptySample();
+      const sampleEnd = bucket.end ?? emptySample();
 
       if (!sample.mounted) {
         findings.push({
@@ -247,17 +299,13 @@ export async function verify(args) {
   return errors > 0 ? 1 : 0;
 }
 
-async function sampleSceneAfterMount(page, sceneId, startFrame, msAfterMount) {
-  // Mount the scene by seeking to its start (which triggers
-  // hf:ready). Then wait `msAfterMount` wall-clock ms — GSAP runs on
-  // wall time so this matches what a viewer playing through would
-  // see at (startFrame + msAfterMount * fps / 1000).
-  await page.evaluate((f) => {
-    const doc = document.querySelector("gm-doc");
-    doc.pause();
-    doc.seekFrame(f);
-  }, startFrame);
-  await page.waitForTimeout(Math.max(50, Math.round(msAfterMount)));
+function emptySample() {
+  return { mounted: false, contentLen: 0, visibleRects: 0, maxOpacity: 0, rectSig: "", elements: [] };
+}
+
+async function sampleSceneSnapshot(page, sceneId) {
+  // Pure DOM-state snapshot. Assumes the caller has already advanced
+  // the fake clock + seekFrame'd the runtime to the target frame.
   return await page.evaluate((sid) => {
     const mount = document.querySelector(`.gm-scene-mount[data-scene-id="${sid}"]`);
     if (!mount) {
