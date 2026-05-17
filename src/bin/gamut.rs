@@ -10,9 +10,9 @@
 use clap::{Parser, Subcommand};
 use gamut::query::{
     banding, bbox_of, color_at, color_in, contrast, diff_videos, events_from_composition,
-    in_safe_area, no_overlap, on_beat, transform_inherits, visibility_of, DiffMetric,
-    DiffOptions, FrameDiff, FramePixels, FrameSnapshot, OverlapPair, Rect, ScoredEvent,
-    VisibilityVerdict,
+    in_safe_area, no_overlap, on_beat, text_visible, transform_inherits, visibility_of,
+    DiffMetric, DiffOptions, FrameDiff, FramePixels, FrameSnapshot, OverlapPair, Rect,
+    ScoredEvent, VisibilityVerdict,
 };
 use gamut::render_offline::{render_composition, Composition};
 use gamut::verify::{verify, Level};
@@ -115,6 +115,18 @@ enum Cmd {
         /// Default 33ms (= one frame at 30fps).
         #[arg(long, default_value_t = 33, requires = "on_beat")]
         tolerance_ms: u32,
+        /// OCR the rendered frame and check that `<text>` appears in the
+        /// element's pixels. Use --in to crop to a selector for ~10x
+        /// speedup. Tolerance is allowed Levenshtein edits.
+        #[arg(long, value_name = "TEXT")]
+        text_visible: Option<String>,
+        /// Crop OCR to this selector's bbox.
+        #[arg(long, value_name = "SELECTOR", requires = "text_visible")]
+        text_in: Option<String>,
+        /// Allowed Levenshtein edit distance for --text-visible. Default 2
+        /// (tesseract on rendered text is usually ≤1 errors).
+        #[arg(long, default_value_t = 2, requires = "text_visible")]
+        text_tolerance: u32,
         /// Output the FrameSnapshot itself as JSON (debug aid for agents).
         #[arg(long)]
         snapshot: bool,
@@ -189,6 +201,9 @@ fn main() -> ExitCode {
             banding: banding_arg,
             on_beat: on_beat_arg,
             tolerance_ms,
+            text_visible: text_visible_arg,
+            text_in,
+            text_tolerance,
             snapshot,
             json: _json,
         } => run_query(QueryArgs {
@@ -208,6 +223,9 @@ fn main() -> ExitCode {
             banding: banding_arg,
             on_beat: on_beat_arg,
             tolerance_ms,
+            text_visible: text_visible_arg,
+            text_in,
+            text_tolerance,
             snapshot,
         }),
         Cmd::Diff {
@@ -380,6 +398,16 @@ enum QueryEntry {
         events: Vec<ScoredEvent>,
         exec_ms: u128,
     },
+    TextVisible {
+        ok: bool,
+        expected: String,
+        detected: Option<String>,
+        edit_distance: Option<u32>,
+        tolerance: u32,
+        selector: Option<String>,
+        error: Option<String>,
+        exec_ms: u128,
+    },
     Snapshot {
         node_count: usize,
         exec_ms: u128,
@@ -403,6 +431,9 @@ struct QueryArgs {
     banding: Option<String>,
     on_beat: Option<PathBuf>,
     tolerance_ms: u32,
+    text_visible: Option<String>,
+    text_in: Option<String>,
+    text_tolerance: u32,
     snapshot: bool,
 }
 
@@ -446,6 +477,7 @@ fn run_query(args: QueryArgs) -> ExitCode {
         || args.contrast.is_some()
         || args.banding.is_some()
         || args.on_beat.is_some()
+        || args.text_visible.is_some()
         || args.snapshot;
     if !any_query {
         eprintln!(
@@ -462,7 +494,8 @@ fn run_query(args: QueryArgs) -> ExitCode {
     let needs_pixels = args.color_at.is_some()
         || args.color_in.is_some()
         || args.contrast.is_some()
-        || args.banding.is_some();
+        || args.banding.is_some()
+        || args.text_visible.is_some();
     let pixels: Option<FramePixels> = if needs_pixels {
         FramePixels::at(&comp, &root_dir, t_secs)
     } else {
@@ -666,6 +699,33 @@ fn run_query(args: QueryArgs) -> ExitCode {
                 return ExitCode::from(3);
             }
         }
+    }
+    if let Some(text) = args.text_visible.as_deref() {
+        let t = Instant::now();
+        let r = pixels
+            .as_ref()
+            .map(|p| text_visible(&snap, p, text, args.text_in.as_deref(), args.text_tolerance, 8))
+            .unwrap_or(gamut::query::TextVisibleResult {
+                ok: false,
+                expected: text.to_string(),
+                detected: None,
+                edit_distance: None,
+                tolerance: args.text_tolerance,
+                selector: args.text_in.clone(),
+                bbox: None,
+                error: Some("no rendered pixels".into()),
+            });
+        if r.ok { passed += 1 } else { failed += 1 }
+        entries.push(QueryEntry::TextVisible {
+            ok: r.ok,
+            expected: r.expected,
+            detected: r.detected,
+            edit_distance: r.edit_distance,
+            tolerance: r.tolerance,
+            selector: r.selector,
+            error: r.error,
+            exec_ms: t.elapsed().as_millis(),
+        });
     }
     if args.snapshot {
         let t = Instant::now();
