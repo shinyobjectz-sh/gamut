@@ -14,12 +14,14 @@ pub mod beat;
 pub mod diff;
 pub mod ocr;
 pub mod pixels;
+pub mod repl;
 pub mod scene_graph;
 pub mod snapshot;
 
 pub use beat::{check as on_beat, events_from_composition, CompositionEvent, OnBeatResult, ScoredEvent};
 pub use diff::{diff_videos, DiffMetric, DiffOptions, DiffResult, FrameDiff};
 pub use ocr::{text_visible, TextVisibleResult};
+pub use repl::run as run_repl;
 pub use pixels::{
     banding, color_at, color_in, contrast, BandingResult, ColorAtResult, ColorInResult,
     ContrastResult, FramePixels,

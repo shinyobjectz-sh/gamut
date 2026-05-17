@@ -133,6 +133,11 @@ enum Cmd {
         /// Suppress text output; emit a single JSON object instead.
         #[arg(long, default_value_t = true)]
         json: bool,
+        /// Enter NDJSON REPL mode — one command per stdin line, one response
+        /// per stdout line, with FrameSnapshot/FramePixels caches keyed by
+        /// frame index. Ignores all other --flags; commands come from stdin.
+        #[arg(long, conflicts_with_all = ["bbox", "visible", "color_at", "text_visible"])]
+        repl: bool,
     },
     /// Per-frame diff between two rendered MP4s. Pure-Rust pixelmatch or
     /// SSIM; reports per-frame entries + median/p95/worst-frame stats.
@@ -206,7 +211,12 @@ fn main() -> ExitCode {
             text_tolerance,
             snapshot,
             json: _json,
-        } => run_query(QueryArgs {
+            repl,
+        } => {
+            if repl {
+                return run_repl_mode(comp);
+            }
+            run_query(QueryArgs {
             comp,
             at,
             bbox,
@@ -227,7 +237,8 @@ fn main() -> ExitCode {
             text_in,
             text_tolerance,
             snapshot,
-        }),
+        })
+        }
         Cmd::Diff {
             a,
             b,
@@ -867,6 +878,19 @@ fn parse_rect(s: &str) -> Option<Rect> {
         w: parts[2].trim().parse().ok()?,
         h: parts[3].trim().parse().ok()?,
     })
+}
+
+fn run_repl_mode(comp_path: PathBuf) -> ExitCode {
+    let (comp, root_dir) = match Composition::from_json_path(&comp_path) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error loading {}: {e}", comp_path.display());
+            return ExitCode::from(3);
+        }
+    };
+    let processed = gamut::query::run_repl(&comp, &root_dir);
+    eprintln!("gamut query --repl: processed {processed} command(s)");
+    ExitCode::SUCCESS
 }
 
 fn run_verify(comp_path: PathBuf, deep: bool) -> ExitCode {
