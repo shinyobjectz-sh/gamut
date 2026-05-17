@@ -1246,6 +1246,7 @@ dependencies = [
  "blitz-html",
  "blitz-paint",
  "blitz-traits",
+ "bytemuck",
  "clap",
  "image",
  "kurbo",
@@ -1257,6 +1258,7 @@ dependencies = [
  "rustfft",
  "serde",
  "serde_json",
+ "shady",
  "symphonia",
  "thiserror 2.0.18",
  "twox-hash",
@@ -3025,6 +3027,16 @@ checksum = "170fb83ab34de17dc69aa7c67482b22218ddb85da56546f9bd6b929e32a05930"
 dependencies = [
  "serde",
  "stable_deref_trait",
+]
+
+[[package]]
+name = "shady"
+version = "0.0.0"
+dependencies = [
+ "animato",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

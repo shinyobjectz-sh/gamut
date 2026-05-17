@@ -351,6 +351,7 @@ mod tests {
                 start_frame: 0,
                 duration_frames: 30,
                 motion: vec![],
+                transition_in: None,
             },
             &dir,
         );
@@ -375,6 +376,7 @@ mod tests {
                 start_frame: 0,
                 duration_frames: 30,
                 motion: vec![],
+                transition_in: None,
             },
             &dir,
         );
@@ -400,6 +402,7 @@ mod tests {
                     start_at_secs: 0.0,
                     kind: MotionKind::From,
                 }],
+                transition_in: None,
             },
             &dir,
         );
@@ -432,6 +435,7 @@ mod tests {
                 start_frame: 0,
                 duration_frames: 30,
                 motion: vec![],
+                transition_in: None,
             },
             &dir,
         );
@@ -456,6 +460,7 @@ mod tests {
                 start_frame: 0,
                 duration_frames: 30,
                 motion: vec![],
+                transition_in: None,
             },
             &dir,
         );
@@ -481,7 +486,7 @@ mod tests {
         let (comp, root) = comp_with(
             SceneSpec {
                 html_path: PathBuf::from("scene.html"),
-                start_frame: 0, duration_frames: 30, motion: vec![],
+                start_frame: 0, duration_frames: 30, motion: vec![], transition_in: None,
             },
             &dir,
         );
@@ -506,7 +511,7 @@ mod tests {
         let (comp, root) = comp_with(
             SceneSpec {
                 html_path: PathBuf::from("scene.html"),
-                start_frame: 0, duration_frames: 30, motion: vec![],
+                start_frame: 0, duration_frames: 30, motion: vec![], transition_in: None,
             },
             &dir,
         );
@@ -546,6 +551,7 @@ mod tests {
                 start_frame: 0,
                 duration_frames: 30,
                 motion: vec![],
+                transition_in: None,
             },
             &dir,
         );

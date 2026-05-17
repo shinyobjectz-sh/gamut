@@ -33,6 +33,7 @@ pub mod motion;
 pub mod query;
 pub mod render;
 pub mod render_offline;
+pub mod shader;
 pub mod verify;
 pub mod video;
 

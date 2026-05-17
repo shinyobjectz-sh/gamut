@@ -77,6 +77,13 @@ rubato = "0.16"
 # Rust, no FFI; matches numpy/librosa's RFFT for our window sizes.
 rustfft = "6"
 
+# Shady: Hydra-shaped DSL → WGSL + render-graph spec. Purpose-built for
+# gamut. Used for scene-to-scene shader transitions and <gm-shader>
+# wrapper effects. Path-dep because both packages live in this monorepo
+# and evolve together.
+shady = { path = "../shady" }
+bytemuck = { version = "1", features = ["derive"] }
+
 # CLI argument parsing. Used by the single `gamut` binary for subcommand
 # dispatch (render, verify, query, shader).
 clap = { version = "4", features = ["derive"] }

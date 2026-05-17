@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 
 /// One scene placed on the timeline. Resolves relative `html_path` against the
 /// composition root directory passed to [`render_composition`].
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SceneSpec {
     /// Path to the scene's HTML file, relative to the composition root.
     pub html_path: PathBuf,
@@ -57,6 +57,25 @@ pub struct SceneSpec {
     /// Motion tracks attached to the scene. Times in each spec are relative
     /// to `start_frame`.
     pub motion: Vec<MotionSpec>,
+    /// Optional shader transition into this scene. When present, the first
+    /// `transition_in.duration_secs` of the scene's timeline are rendered
+    /// as a shady-driven crossfade/wipe/etc. from the previous scene's last
+    /// settled frame to this scene's content.
+    #[serde(default)]
+    pub transition_in: Option<TransitionSpec>,
+}
+
+/// Declares a shader transition into a scene. Currently only inline shady
+/// source is supported; file-source (`src: "transitions/wipe.shady"`) is a
+/// small follow-on once we hit a use case for reusable transitions.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TransitionSpec {
+    /// Inline shady source expression. Must produce a 2-input transition
+    /// — `src(0)` = previous scene, `src(1)` = this scene. The `progress`
+    /// CSS prop (0..1) is bound by the orchestrator.
+    pub shady: String,
+    /// Transition window length in seconds.
+    pub duration_secs: f32,
 }
 
 /// One Animato tween bound to a CSS-id selector inside a scene.
@@ -225,6 +244,16 @@ pub fn render_composition(
     // init cost (~100ms) 480 times.
     let mut renderer = Renderer::new(comp.width, comp.height);
 
+    // Per-scene shader-transition pipelines (built lazily). Same shader is
+    // expensive to re-build per frame; building once at the transition's
+    // first frame and caching by scene index amortizes the cost.
+    let mut transitions: HashMap<usize, crate::shader::TransitionPipeline> = HashMap::new();
+    let wgpu_pair = if comp.scenes.iter().any(|s| s.transition_in.is_some()) {
+        crate::shader::create_wgpu()
+    } else {
+        None
+    };
+
     // 3. Walk each frame in order.
     let bg_pixels = vec![0u8; (comp.width * comp.height * 4) as usize];
     for frame in 0..comp.duration_frames {
@@ -234,12 +263,69 @@ pub fn render_composition(
                 let scene = &comp.scenes[scene_idx];
                 let local_frame = frame - scene.start_frame;
                 let local_t_secs = local_frame as f32 / comp.fps as f32;
-                let runtime = scene_state
-                    .entry(scene_idx)
-                    .or_insert_with(|| build_scene_runtime(scene, root_dir, comp.width, comp.height));
-                runtime.motion.tick(local_t_secs, runtime.doc.as_mut());
-                runtime.doc.as_mut().resolve(0.0);
-                renderer.render(runtime.doc.as_mut())
+
+                // Check for an active transition into this scene.
+                let in_transition = scene
+                    .transition_in
+                    .as_ref()
+                    .filter(|t| t.duration_secs > 0.0 && scene_idx > 0)
+                    .map(|t| {
+                        let dur = t.duration_secs;
+                        let window_frames = (dur * comp.fps as f32) as u32;
+                        (t, dur, window_frames)
+                    });
+
+                let in_window = in_transition
+                    .as_ref()
+                    .map(|(_, _, wf)| local_frame < *wf)
+                    .unwrap_or(false);
+
+                if in_window {
+                    let (t_spec, dur, _wf) = in_transition.as_ref().unwrap();
+                    let progress = (local_t_secs / dur).clamp(0.0, 1.0);
+
+                    // Render frame B (this scene at local_t_secs).
+                    let runtime_b = scene_state
+                        .entry(scene_idx)
+                        .or_insert_with(|| build_scene_runtime(scene, root_dir, comp.width, comp.height));
+                    runtime_b.motion.tick(local_t_secs, runtime_b.doc.as_mut());
+                    runtime_b.doc.as_mut().resolve(0.0);
+                    let frame_b = renderer.render(runtime_b.doc.as_mut());
+
+                    // Render frame A — the previous scene at its final
+                    // settled frame. (Cheaper than re-ticking; the previous
+                    // scene's motion has already settled by definition.)
+                    let prev_scene = &comp.scenes[scene_idx - 1];
+                    let prev_last_local =
+                        (prev_scene.duration_frames - 1) as f32 / comp.fps as f32;
+                    let runtime_a = scene_state.entry(scene_idx - 1).or_insert_with(|| {
+                        build_scene_runtime(prev_scene, root_dir, comp.width, comp.height)
+                    });
+                    runtime_a.motion.tick(prev_last_local, runtime_a.doc.as_mut());
+                    runtime_a.doc.as_mut().resolve(0.0);
+                    let frame_a = renderer.render(runtime_a.doc.as_mut());
+
+                    // Build the pipeline lazily.
+                    let pipeline = transitions.entry(scene_idx).or_insert_with(|| {
+                        let (dev, q) = wgpu_pair
+                            .as_ref()
+                            .expect("wgpu_pair must be Some when transitions are present")
+                            .clone();
+                        let src = crate::shader::shady_source(&t_spec.shady)
+                            .unwrap_or_else(|e| panic!("transition compile: {e}"));
+                        crate::shader::TransitionPipeline::new(dev, q, comp.width, comp.height, &src)
+                            .unwrap_or_else(|e| panic!("transition pipeline: {e}"))
+                    });
+                    let absolute_t = frame as f32 / comp.fps as f32;
+                    pipeline.render(&frame_a, &frame_b, absolute_t, progress)
+                } else {
+                    let runtime = scene_state
+                        .entry(scene_idx)
+                        .or_insert_with(|| build_scene_runtime(scene, root_dir, comp.width, comp.height));
+                    runtime.motion.tick(local_t_secs, runtime.doc.as_mut());
+                    runtime.doc.as_mut().resolve(0.0);
+                    renderer.render(runtime.doc.as_mut())
+                }
             }
         };
         encoder.push_frame(&RgbaFrame::new(comp.width, comp.height, pixels))?;
@@ -377,11 +463,11 @@ mod tests {
             scenes: vec![
                 SceneSpec {
                     html_path: PathBuf::from("a.html"),
-                    start_frame: 0, duration_frames: 10, motion: vec![],
+                    start_frame: 0, duration_frames: 10, motion: vec![], transition_in: None,
                 },
                 SceneSpec {
                     html_path: PathBuf::from("b.html"),
-                    start_frame: 10, duration_frames: 10, motion: vec![],
+                    start_frame: 10, duration_frames: 10, motion: vec![], transition_in: None,
                 },
             ],
             audio_cues: vec![],
@@ -399,7 +485,7 @@ mod tests {
             width: 64, height: 64, fps: 30, duration_frames: 10,
             scenes: vec![SceneSpec {
                 html_path: PathBuf::from("a.html"),
-                start_frame: 5, duration_frames: 10, motion: vec![],
+                start_frame: 5, duration_frames: 10, motion: vec![], transition_in: None,
             }],
             audio_cues: vec![],
         };
@@ -431,11 +517,11 @@ mod tests {
             scenes: vec![
                 SceneSpec {
                     html_path: PathBuf::from("a.html"),
-                    start_frame: 0, duration_frames: 3, motion: vec![],
+                    start_frame: 0, duration_frames: 3, motion: vec![], transition_in: None,
                 },
                 SceneSpec {
                     html_path: PathBuf::from("b.html"),
-                    start_frame: 3, duration_frames: 3, motion: vec![],
+                    start_frame: 3, duration_frames: 3, motion: vec![], transition_in: None,
                 },
             ],
             audio_cues: vec![],
