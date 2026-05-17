@@ -29,7 +29,6 @@
 //! Anything else is bound to zero — we'll wire audio + beat + arbitrary
 //! props as the use case shows up.
 
-use bytemuck::{Pod, Zeroable};
 use shady::{compile, parse, EmitOutput, TextureRef, UniformKind};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -170,10 +169,6 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
   return out;
 }
 "#;
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct _PodMarker(u32);
 
 impl TransitionPipeline {
     /// Build a pipeline at `(width, height)` from a shady source. Allocates
