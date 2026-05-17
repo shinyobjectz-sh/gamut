@@ -9,9 +9,10 @@
 
 use clap::{Parser, Subcommand};
 use gamut::query::{
-    banding, bbox_of, color_at, color_in, contrast, events_from_composition, in_safe_area,
-    no_overlap, on_beat, transform_inherits, visibility_of, FramePixels, FrameSnapshot,
-    OverlapPair, Rect, ScoredEvent, VisibilityVerdict,
+    banding, bbox_of, color_at, color_in, contrast, diff_videos, events_from_composition,
+    in_safe_area, no_overlap, on_beat, transform_inherits, visibility_of, DiffMetric,
+    DiffOptions, FrameDiff, FramePixels, FrameSnapshot, OverlapPair, Rect, ScoredEvent,
+    VisibilityVerdict,
 };
 use gamut::render_offline::{render_composition, Composition};
 use gamut::verify::{verify, Level};
@@ -121,6 +122,32 @@ enum Cmd {
         #[arg(long, default_value_t = true)]
         json: bool,
     },
+    /// Per-frame diff between two rendered MP4s. Pure-Rust pixelmatch or
+    /// SSIM; reports per-frame entries + median/p95/worst-frame stats.
+    Diff {
+        /// First (baseline) MP4.
+        a: PathBuf,
+        /// Second (candidate) MP4.
+        b: PathBuf,
+        /// Metric: `pixelmatch` or `ssim`. Default ssim.
+        #[arg(long, default_value = "ssim")]
+        metric: String,
+        /// Per-frame fail threshold. For pixelmatch this is the fraction
+        /// of differing pixels; for ssim it's 1-mean_ssim. Default 0.05.
+        #[arg(long, default_value_t = 0.05)]
+        threshold: f32,
+        /// Clip both frames to this region before diffing. Format: `x,y,w,h`.
+        #[arg(long, value_name = "X,Y,W,H")]
+        clip: Option<String>,
+        /// Whole-video budget — fail if more than this fraction of frames
+        /// fail. Default 0.0 (any failure fails the comparison).
+        #[arg(long, default_value_t = 0.0)]
+        max_diff_ratio: f32,
+        /// Write the full per-frame JSON report to this path. Otherwise
+        /// only the aggregate stats are printed.
+        #[arg(long, value_name = "PATH")]
+        report: Option<PathBuf>,
+    },
     /// Shader pipeline tools (Phase 7+ — not yet implemented).
     Shader {
         #[command(subcommand)]
@@ -183,6 +210,15 @@ fn main() -> ExitCode {
             tolerance_ms,
             snapshot,
         }),
+        Cmd::Diff {
+            a,
+            b,
+            metric,
+            threshold,
+            clip,
+            max_diff_ratio,
+            report,
+        } => run_diff(a, b, metric, threshold, clip, max_diff_ratio, report),
         Cmd::Shader { op: ShaderOp::Validate { .. } } => {
             eprintln!("gamut shader: not yet implemented — tracked at wb-so23 (Phase 7a).");
             ExitCode::from(3)
@@ -662,6 +698,96 @@ fn run_query(args: QueryArgs) -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[derive(Serialize)]
+struct DiffSummary {
+    ok: bool,
+    metric: DiffMetric,
+    threshold: f32,
+    frames_compared: u32,
+    frames_failed: u32,
+    median_score: f32,
+    p95_score: f32,
+    worst: Option<FrameDiff>,
+    total_ms: u128,
+    report_path: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_diff(
+    a: PathBuf,
+    b: PathBuf,
+    metric_s: String,
+    threshold: f32,
+    clip_s: Option<String>,
+    max_diff_ratio: f32,
+    report_path: Option<PathBuf>,
+) -> ExitCode {
+    let total_start = Instant::now();
+    let metric = match metric_s.as_str() {
+        "pixelmatch" => DiffMetric::Pixelmatch,
+        "ssim" => DiffMetric::Ssim,
+        other => {
+            eprintln!("unknown --metric '{other}', want 'pixelmatch' or 'ssim'");
+            return ExitCode::from(3);
+        }
+    };
+    let clip = match clip_s.as_deref() {
+        Some(s) => match parse_rect(s) {
+            Some(r) => Some(r),
+            None => {
+                eprintln!("invalid --clip '{s}', want 'x,y,w,h'");
+                return ExitCode::from(3);
+            }
+        },
+        None => None,
+    };
+    let opts = DiffOptions {
+        metric,
+        threshold,
+        clip,
+        max_diff_ratio,
+    };
+    let result = match diff_videos(&a, &b, &opts) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("diff failed: {e}");
+            return ExitCode::from(3);
+        }
+    };
+
+    // Optional full per-frame report sidecar.
+    let mut report_str: Option<String> = None;
+    if let Some(p) = report_path.as_ref() {
+        let json = serde_json::to_string_pretty(&result).expect("diff report");
+        if let Err(e) = std::fs::write(p, &json) {
+            eprintln!("write --report {}: {e}", p.display());
+            return ExitCode::from(3);
+        }
+        report_str = Some(p.display().to_string());
+    }
+
+    let summary = DiffSummary {
+        ok: result.ok,
+        metric: result.metric,
+        threshold: result.threshold,
+        frames_compared: result.frames_compared,
+        frames_failed: result.frames_failed,
+        median_score: result.median_score,
+        p95_score: result.p95_score,
+        worst: result.worst.clone(),
+        total_ms: total_start.elapsed().as_millis(),
+        report_path: report_str,
+    };
+    let json = serde_json::to_string_pretty(&summary).expect("summary");
+    println!("{json}");
+
+    if result.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }
 
