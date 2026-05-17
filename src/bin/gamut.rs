@@ -176,6 +176,13 @@ enum Cmd {
         #[command(subcommand)]
         op: ScreenplayOp,
     },
+    /// Velocity-profile tools — propose a BPM curve from a screenplay,
+    /// validate it against a music track's detected BPM, and render the
+    /// curve as SVG. Per the screenplay-to-MP4 PRD §2.
+    Velocity {
+        #[command(subcommand)]
+        op: VelocityOp,
+    },
 }
 
 #[derive(Subcommand)]
@@ -196,6 +203,54 @@ enum ScreenplayOp {
         /// Pretty-print the emitted JSON. Default: compact.
         #[arg(long)]
         pretty: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum VelocityOp {
+    /// Propose a velocity profile from a Fountain screenplay (heuristic,
+    /// no LLM). Outputs the JSON profile to stdout or `-o <path>`.
+    Propose {
+        /// Path to the Fountain source file.
+        screenplay: PathBuf,
+        /// Optional output path. Without it, JSON goes to stdout.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// Validate a velocity profile against the detected BPM of a music
+    /// track. Onsets within ±window-radius of each anchor are
+    /// converted to BPM and compared.
+    Validate {
+        /// Path to the JSON velocity profile.
+        profile: PathBuf,
+        /// Path to the music file.
+        #[arg(long, value_name = "AUDIO")]
+        against: PathBuf,
+        /// BPM delta allowed per anchor before it's flagged. Default 5.
+        #[arg(long, default_value_t = 5.0)]
+        tolerance: f32,
+        /// Window radius in seconds around each anchor for onset
+        /// counting. Default 2.0.
+        #[arg(long, default_value_t = 2.0)]
+        window: f32,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// Render the velocity profile as standalone SVG.
+    RenderCurve {
+        /// Path to the JSON velocity profile.
+        profile: PathBuf,
+        /// Optional validation report (output of `velocity validate`) to
+        /// overlay detected BPM points + verdict.
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        /// Optional output SVG path. Without it, SVG goes to stdout.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -273,7 +328,119 @@ fn main() -> ExitCode {
         Cmd::Screenplay { op: ScreenplayOp::Parse { path, pretty } } => {
             run_screenplay_parse(path, pretty)
         }
+        Cmd::Velocity { op } => run_velocity(op),
     }
+}
+
+fn run_velocity(op: VelocityOp) -> ExitCode {
+    use gamut::velocity::{propose_from_screenplay, render_curve_svg, validate_against_bpm};
+    match op {
+        VelocityOp::Propose { screenplay, out, pretty } => {
+            let src = match std::fs::read_to_string(&screenplay) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("read {}: {e}", screenplay.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let s = match fountain::parse(&src) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("parse {}: {e}", screenplay.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let profile = propose_from_screenplay(&s);
+            let json = if pretty {
+                serde_json::to_string_pretty(&profile)
+            } else {
+                serde_json::to_string(&profile)
+            };
+            match (json, out) {
+                (Ok(j), Some(p)) => {
+                    if let Err(e) = std::fs::write(&p, j) {
+                        eprintln!("write {}: {e}", p.display());
+                        return ExitCode::from(2);
+                    }
+                    eprintln!("wrote {}", p.display());
+                    ExitCode::SUCCESS
+                }
+                (Ok(j), None) => {
+                    println!("{j}");
+                    ExitCode::SUCCESS
+                }
+                (Err(e), _) => {
+                    eprintln!("serialize: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        VelocityOp::Validate { profile, against, tolerance, window, pretty } => {
+            let p = match read_profile(&profile) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("load profile: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let report = match validate_against_bpm(&p, &against, tolerance, window) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("validate: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let json = if pretty {
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            } else {
+                serde_json::to_string(&report).unwrap_or_default()
+            };
+            println!("{json}");
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        VelocityOp::RenderCurve { profile, overlay, out } => {
+            let p = match read_profile(&profile) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("load profile: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let overlay_report = match overlay.as_ref() {
+                Some(path) => match std::fs::read_to_string(path).and_then(|s| {
+                    serde_json::from_str(&s).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                }) {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        eprintln!("load overlay {}: {e}", path.display());
+                        return ExitCode::from(2);
+                    }
+                },
+                None => None,
+            };
+            let svg = render_curve_svg(&p, overlay_report.as_ref());
+            match out {
+                Some(p) => {
+                    if let Err(e) = std::fs::write(&p, svg) {
+                        eprintln!("write {}: {e}", p.display());
+                        return ExitCode::from(2);
+                    }
+                    eprintln!("wrote {}", p.display());
+                }
+                None => println!("{svg}"),
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn read_profile(path: &PathBuf) -> Result<gamut::velocity::VelocityProfile, String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    serde_json::from_str(&src).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
 fn run_screenplay_parse(path: PathBuf, pretty: bool) -> ExitCode {

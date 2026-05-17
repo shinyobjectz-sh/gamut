@@ -248,7 +248,7 @@ mod tests {
             width: 64, height: 64, fps: 30, duration_frames: 30,
             scenes: vec![SceneSpec {
                 html_path: PathBuf::from("nonexistent.html"),
-                start_frame: 0, duration_frames: 30, motion: vec![], transition_in: None,
+                start_frame: 0, duration_frames: 30, motion: vec![], transition_in: None, video_bg: None,
             }],
             audio_cues: vec![],
         };
@@ -275,6 +275,7 @@ mod tests {
                     kind: MotionKind::From,
                 }],
                 transition_in: None,
+                video_bg: None,
             }],
             audio_cues: vec![],
         };
@@ -301,6 +302,7 @@ mod tests {
                     kind: MotionKind::To,
                 }],
                 transition_in: None,
+                video_bg: None,
             }],
             audio_cues: vec![],
         };
@@ -317,7 +319,7 @@ mod tests {
             width: 64, height: 64, fps: 30, duration_frames: 10,
             scenes: vec![SceneSpec {
                 html_path: PathBuf::from("a.html"),
-                start_frame: 5, duration_frames: 10, motion: vec![], transition_in: None,
+                start_frame: 5, duration_frames: 10, motion: vec![], transition_in: None, video_bg: None,
             }],
             audio_cues: vec![],
         };

@@ -363,7 +363,7 @@ mod tests {
                 start_frame: 0,
                 duration_frames: 30,
                 motion: vec![],
-                transition_in: None,
+                transition_in: None, video_bg: None,
             }],
             audio_cues: vec![],
         }

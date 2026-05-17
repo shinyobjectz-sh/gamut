@@ -545,11 +545,11 @@ mod tests {
             scenes: vec![
                 SceneSpec {
                     html_path: PathBuf::from("a.html"),
-                    start_frame: 0, duration_frames: 10, motion: vec![], transition_in: None,
+                    start_frame: 0, duration_frames: 10, motion: vec![], transition_in: None, video_bg: None,
                 },
                 SceneSpec {
                     html_path: PathBuf::from("b.html"),
-                    start_frame: 10, duration_frames: 10, motion: vec![], transition_in: None,
+                    start_frame: 10, duration_frames: 10, motion: vec![], transition_in: None, video_bg: None,
                 },
             ],
             audio_cues: vec![],
@@ -567,7 +567,7 @@ mod tests {
             width: 64, height: 64, fps: 30, duration_frames: 10,
             scenes: vec![SceneSpec {
                 html_path: PathBuf::from("a.html"),
-                start_frame: 5, duration_frames: 10, motion: vec![], transition_in: None,
+                start_frame: 5, duration_frames: 10, motion: vec![], transition_in: None, video_bg: None,
             }],
             audio_cues: vec![],
         };
@@ -599,11 +599,11 @@ mod tests {
             scenes: vec![
                 SceneSpec {
                     html_path: PathBuf::from("a.html"),
-                    start_frame: 0, duration_frames: 3, motion: vec![], transition_in: None,
+                    start_frame: 0, duration_frames: 3, motion: vec![], transition_in: None, video_bg: None,
                 },
                 SceneSpec {
                     html_path: PathBuf::from("b.html"),
-                    start_frame: 3, duration_frames: 3, motion: vec![], transition_in: None,
+                    start_frame: 3, duration_frames: 3, motion: vec![], transition_in: None, video_bg: None,
                 },
             ],
             audio_cues: vec![],
