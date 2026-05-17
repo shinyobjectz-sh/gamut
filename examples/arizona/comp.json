@@ -36,7 +36,7 @@
       "start_frame": 175,
       "duration_frames": 78,
       "transition_in": {
-        "shady": "src(0).blur(18).blend(src(1).blur(18), prop(\"progress\")).out",
+        "shady": "src(0).blur(8).blend(src(1).blur(8), prop(\"progress\")).out",
         "duration_secs": 0.6
       },
       "motion": [
