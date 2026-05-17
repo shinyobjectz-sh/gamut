@@ -1,0 +1,75 @@
+[package]
+name = "gamut"
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Gamut motion-graphics renderer. Blitz for HTML/CSS, Animato for timeline, Vello for rasterization, rsmpeg for encode. Pure Rust, no Chromium. Ships a single `gamut` CLI with render / verify / query / shader subcommands."
+
+# Workspace pulled to per-crate to keep things simple — one crate, one Cargo.toml.
+# Split into multiple crates only if/when modules start being independently consumable.
+
+[dependencies]
+# HTML + CSS render pipeline (upstream Blitz, crates.io — not via vendor/rvst/blitz/).
+# Using the 0.3.0-alpha track because it aligns with anyrender 0.10 + peniko 0.6
+# + kurbo 0.13 (the 0.2 stable track is on anyrender 0.6 and the ecosystem
+# split). The alpha version is what upstream is actively maintaining; the
+# breaking-version churn settles before 0.3.0-stable.
+blitz-dom = { version = "=0.3.0-alpha.3", default-features = false, features = ["system_fonts", "woff"] }
+blitz-html = { version = "=0.3.0-alpha.3", default-features = false }
+blitz-paint = { version = "=0.3.0-alpha.3", default-features = false }
+blitz-traits = { version = "=0.3.0-alpha.3", default-features = false }
+# Vello-CPU renderer (no GPU adapter required — works in CI)
+anyrender = "0.10"
+anyrender_vello_cpu = "0.12"
+# Drawing primitives Blitz exposes through paint_scene
+peniko = "0.6"
+kurbo = "0.13"
+
+# Motion graphics timeline kernel — upstream crates.io, NOT vendor/animato/
+animato = { version = "1.1", features = ["serde"] }
+
+# IR / serde / utilities
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+
+# PNG output for debug + per-frame snapshot
+png = "0.17"
+
+# IMPORTANT: blitz-dom 0.3.0-alpha.3 depends on `image = { ..., default-features = false }`
+# and never enables any decoder. Every `<img src=…>` decode silently fails.
+# Adding the image crate here with the codec features Cargo unifies them
+# onto blitz-dom's instance. Without this, the offline render shows blank
+# space where images should appear. Pin to 0.25.6 to match blitz-dom's
+# exact version requirement.
+image = { version = "=0.25.6", features = ["jpeg", "png", "webp", "gif"] }
+
+# URL parsing (file:// for scene base URLs, http(s):// would be added if/when
+# we wire up a real net provider). Already a transitive dep of blitz-traits;
+# pinning explicitly so we're not bound by feature-unification surprises.
+url = "2"
+
+# Video encode — rsmpeg bindings to system FFmpeg 8.x (homebrew ffmpeg).
+# Build prereq: `brew install ffmpeg` on macOS, or libavformat/libavcodec
+# dev packages on Linux. link_system_ffmpeg disables the bundled-build path
+# (which has its own toolchain quirks on M-series Macs).
+rsmpeg = { version = "0.18", features = ["ffmpeg8", "link_system_ffmpeg"] }
+
+# Pure-Rust audio decode + resample for the multi-cue mixer (Phase 3).
+# `all` enables every codec — MP3/AAC/FLAC/Opus/Vorbis/WAV. Rubato is the
+# polyphase resampler. The mixer itself is hand-rolled (~250 LOC) and aligns
+# to the video time-base.
+symphonia = { version = "0.5", features = ["all"] }
+rubato = "0.16"
+
+# CLI argument parsing. Used by the single `gamut` binary for subcommand
+# dispatch (render, verify, query, shader).
+clap = { version = "4", features = ["derive"] }
+
+[[bin]]
+name = "gamut"
+path = "src/bin/gamut.rs"
+
+[dev-dependencies]

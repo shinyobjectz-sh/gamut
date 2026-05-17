@@ -1,0 +1,444 @@
+//! Offline orchestrator — walk a composition spec, produce an MP4.
+//!
+//! Given a [`Composition`] describing a series of scenes (HTML files with
+//! optional motion specs) and audio cues, this module:
+//!
+//! 1. Opens a [`VideoEncoder`] at the composition's resolution + framerate.
+//! 2. For each frame, identifies the active scene, ticks its motion timeline,
+//!    renders the document via Blitz/Vello-CPU, and pushes the RGBA buffer
+//!    into the encoder.
+//! 3. Builds an [`AudioMixer`] from the composition's cues, renders the full
+//!    audio buffer.
+//! 4. Writes a stereo PCM WAV alongside the MP4. (Container-side audio mux
+//!    into the same MP4 is a follow-on — the rsmpeg encoder is video-only
+//!    today.)
+//!
+//! Scope intentionally narrow: in-memory composition struct, no JSON IR
+//! parsing here — that lives in the CLI (Phase 6). Per the v3 plan: clean
+//! and DRY, single crate.
+//!
+//! ## Typical use
+//!
+//! ```ignore
+//! use gamut::render_offline::{render_composition, Composition, SceneSpec};
+//! use std::path::PathBuf;
+//!
+//! let comp = Composition {
+//!     width: 1280, height: 720, fps: 30, duration_frames: 60,
+//!     scenes: vec![SceneSpec {
+//!         html_path: PathBuf::from("scenes/title.html"),
+//!         start_frame: 0, duration_frames: 60,
+//!         motion: vec![],
+//!     }],
+//!     audio_cues: vec![],
+//! };
+//! let stats = render_composition(&comp, &PathBuf::from("."), &PathBuf::from("out.mp4"))?;
+//! ```
+
+use crate::audio::{AudioCue, AudioMixer};
+use crate::motion::{MotionScene, PropertyName};
+use crate::render::{load_html_with_base, render_document_to_rgba};
+use crate::video::{Codec, RgbaFrame, VideoEncoder, VideoError};
+use animato::Easing;
+use blitz_html::HtmlDocument;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// One scene placed on the timeline. Resolves relative `html_path` against the
+/// composition root directory passed to [`render_composition`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SceneSpec {
+    /// Path to the scene's HTML file, relative to the composition root.
+    pub html_path: PathBuf,
+    /// First frame the scene is visible on (inclusive).
+    pub start_frame: u32,
+    /// Number of frames the scene is visible.
+    pub duration_frames: u32,
+    /// Motion tracks attached to the scene. Times in each spec are relative
+    /// to `start_frame`.
+    pub motion: Vec<MotionSpec>,
+}
+
+/// One Animato tween bound to a CSS-id selector inside a scene.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MotionSpec {
+    /// CSS-id selector ("#title", "#sub").
+    pub selector: String,
+    /// "from" rest-state values or "to" target values, with the kind picked
+    /// by [`MotionSpec::kind`].
+    pub props: Vec<(PropertyName, f32)>,
+    /// Tween duration in seconds.
+    pub duration_secs: f32,
+    /// Easing curve.
+    pub easing: Easing,
+    /// Time offset from the scene's start, in seconds.
+    pub start_at_secs: f32,
+    /// `From` ↔ GSAP `.from(...)`, `To` ↔ GSAP `.to(...)`.
+    pub kind: MotionKind,
+}
+
+/// Whether motion values are the "from" or "to" end of the tween.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionKind {
+    /// Tween from the given values to identity. GSAP `.from`.
+    From,
+    /// Tween from identity to the given values. GSAP `.to`.
+    To,
+}
+
+/// One audio cue scheduled against the composition timeline.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AudioCueSpec {
+    /// Path to an audio asset (any symphonia-supported container).
+    pub asset_path: PathBuf,
+    /// Unique cue id — used by ducking targets to reference this cue.
+    pub id: String,
+    /// First frame this cue starts producing audio.
+    pub start_frame: u32,
+    /// Cue duration in frames.
+    pub duration_frames: u32,
+    /// Linear gain multiplier (1.0 = unity).
+    pub volume: f32,
+    /// Stereo pan (-1.0 = full left, 0 = center, +1.0 = full right).
+    pub pan: f32,
+    /// Fade-in length in frames (linear ramp 0 → volume).
+    pub fade_in_frames: u32,
+    /// Fade-out length in frames (linear ramp volume → 0).
+    pub fade_out_frames: u32,
+    /// Cue ids to duck while this cue is playing.
+    pub duck_targets: Vec<String>,
+    /// Ducking depth in decibels (positive = louder reduction).
+    pub duck_db: f32,
+}
+
+/// Whole composition input.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Composition {
+    /// Output frame width in pixels.
+    pub width: u32,
+    /// Output frame height in pixels.
+    pub height: u32,
+    /// Frame rate (frames per second).
+    pub fps: u32,
+    /// Total composition length in frames.
+    pub duration_frames: u32,
+    /// Scenes laid out on the timeline.
+    pub scenes: Vec<SceneSpec>,
+    /// Audio cues laid out on the timeline.
+    #[serde(default)]
+    pub audio_cues: Vec<AudioCueSpec>,
+}
+
+impl Composition {
+    /// Parse a composition from a JSON file. Relative paths inside the file
+    /// are resolved against the file's parent directory; that directory is
+    /// returned alongside the composition for the caller to pass to
+    /// [`render_composition`].
+    pub fn from_json_path(
+        path: impl AsRef<Path>,
+    ) -> Result<(Self, PathBuf), RenderOfflineError> {
+        let p = path.as_ref();
+        let json = std::fs::read_to_string(p)?;
+        let comp: Composition = serde_json::from_str(&json).map_err(|e| {
+            RenderOfflineError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        })?;
+        let dir = p.parent().unwrap_or(Path::new(".")).to_path_buf();
+        Ok((comp, dir))
+    }
+}
+
+/// Summary of a completed render, for diagnostics.
+#[derive(Debug, Clone, Default)]
+pub struct RenderStats {
+    /// Total frames pushed to the encoder.
+    pub video_frames: u64,
+    /// Total audio samples (per channel) rendered.
+    pub audio_samples_per_channel: u64,
+    /// Wall-clock duration of the render, in milliseconds.
+    pub elapsed_ms: u128,
+    /// Output MP4 file size in bytes.
+    pub mp4_bytes: u64,
+    /// Output WAV file size in bytes (0 if no audio cues).
+    pub wav_bytes: u64,
+}
+
+/// Errors that can happen during offline render.
+#[derive(Debug, thiserror::Error)]
+pub enum RenderOfflineError {
+    /// File I/O failure (scene HTML missing, output path unwritable).
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Video encode error (rsmpeg/libav).
+    #[error("video: {0}")]
+    Video(#[from] VideoError),
+    /// Audio decode / mix error (symphonia/rubato).
+    #[error("audio: {0}")]
+    Audio(#[from] crate::audio::AudioError),
+    /// Composition references a frame past its declared duration.
+    #[error("scene '{0}' extends past composition duration ({1} > {2} frames)")]
+    SceneOverflow(String, u32, u32),
+}
+
+/// Render `comp` to an MP4 at `out_path` + a sibling WAV at the same stem.
+///
+/// `root_dir` is the directory all relative paths in the composition resolve
+/// against (typically the parent dir of the JSON composition file, or the
+/// caller's working directory for in-memory comps).
+pub fn render_composition(
+    comp: &Composition,
+    root_dir: &Path,
+    out_path: &Path,
+) -> Result<RenderStats, RenderOfflineError> {
+    let render_start = std::time::Instant::now();
+    let mut stats = RenderStats::default();
+
+    // Validate scenes fit within the timeline.
+    for scene in &comp.scenes {
+        let end = scene.start_frame + scene.duration_frames;
+        if end > comp.duration_frames {
+            return Err(RenderOfflineError::SceneOverflow(
+                scene.html_path.to_string_lossy().into_owned(),
+                end,
+                comp.duration_frames,
+            ));
+        }
+    }
+
+    // 1. Open video encoder.
+    let _ = std::fs::remove_file(out_path);
+    let mut encoder = VideoEncoder::open(
+        out_path,
+        comp.width,
+        comp.height,
+        comp.fps,
+        Codec::H264,
+    )?;
+
+    // 2. Cache loaded HtmlDocument + MotionScene per scene-index. Document
+    //    is owned per-scene because Blitz mutations are scene-local; we never
+    //    cross-tick state between scenes.
+    let mut scene_state: HashMap<usize, SceneRuntime> = HashMap::new();
+
+    // 3. Walk each frame in order.
+    let bg_pixels = vec![0u8; (comp.width * comp.height * 4) as usize];
+    for frame in 0..comp.duration_frames {
+        let pixels = match active_scene(comp, frame) {
+            None => bg_pixels.clone(),
+            Some(scene_idx) => {
+                let scene = &comp.scenes[scene_idx];
+                let local_frame = frame - scene.start_frame;
+                let local_t_secs = local_frame as f32 / comp.fps as f32;
+                let runtime = scene_state
+                    .entry(scene_idx)
+                    .or_insert_with(|| build_scene_runtime(scene, root_dir, comp.width, comp.height));
+                runtime.motion.tick(local_t_secs, runtime.doc.as_mut());
+                runtime.doc.as_mut().resolve(0.0);
+                render_document_to_rgba(runtime.doc.as_mut(), comp.width, comp.height)
+            }
+        };
+        encoder.push_frame(&RgbaFrame::new(comp.width, comp.height, pixels))?;
+    }
+    encoder.finalize()?;
+    stats.video_frames = comp.duration_frames as u64;
+    stats.mp4_bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+
+    // 4. Audio: render to WAV alongside if any cues present.
+    if !comp.audio_cues.is_empty() {
+        let mut mixer = AudioMixer::new(48_000, comp.fps);
+        for cue in &comp.audio_cues {
+            let resolved = root_dir.join(&cue.asset_path);
+            mixer.add_cue(AudioCue {
+                asset_path: resolved,
+                id: cue.id.clone(),
+                start_frame: cue.start_frame as u64,
+                duration_frames: cue.duration_frames as u64,
+                volume: cue.volume,
+                pan: cue.pan,
+                fade_in_frames: cue.fade_in_frames as u64,
+                fade_out_frames: cue.fade_out_frames as u64,
+                duck_targets: cue.duck_targets.clone(),
+                duck_db: cue.duck_db,
+            })?;
+        }
+        let stereo = mixer.render(comp.duration_frames as u64)?;
+        let wav_path = out_path.with_extension("wav");
+        write_stereo_wav(&wav_path, &stereo, 48_000)?;
+        stats.audio_samples_per_channel = (stereo.len() / 2) as u64;
+        stats.wav_bytes = std::fs::metadata(&wav_path).map(|m| m.len()).unwrap_or(0);
+    }
+
+    stats.elapsed_ms = render_start.elapsed().as_millis();
+    Ok(stats)
+}
+
+struct SceneRuntime {
+    doc: HtmlDocument,
+    motion: MotionScene,
+}
+
+fn build_scene_runtime(
+    scene: &SceneSpec,
+    root_dir: &Path,
+    width: u32,
+    height: u32,
+) -> SceneRuntime {
+    let resolved = root_dir.join(&scene.html_path);
+    let html = std::fs::read_to_string(&resolved)
+        .unwrap_or_else(|e| panic!("scene html unreadable {}: {e}", resolved.display()));
+    // Set base_url to the scene file's absolute path as file:// so relative
+    // <img src> / <link href> references resolve against the scene's dir.
+    let absolute = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let base_url = url::Url::from_file_path(&absolute)
+        .ok()
+        .map(|u| u.to_string());
+    let doc = load_html_with_base(&html, width, height, base_url);
+    let mut motion = MotionScene::new();
+    for m in &scene.motion {
+        match m.kind {
+            MotionKind::From => {
+                motion.from(
+                    doc.as_ref(),
+                    &m.selector,
+                    &m.props,
+                    m.duration_secs,
+                    m.easing.clone(),
+                    m.start_at_secs,
+                );
+            }
+            MotionKind::To => {
+                motion.to(
+                    doc.as_ref(),
+                    &m.selector,
+                    &m.props,
+                    m.duration_secs,
+                    m.easing.clone(),
+                    m.start_at_secs,
+                );
+            }
+        }
+    }
+    SceneRuntime { doc, motion }
+}
+
+fn active_scene(comp: &Composition, frame: u32) -> Option<usize> {
+    comp.scenes.iter().position(|s| {
+        frame >= s.start_frame && frame < s.start_frame + s.duration_frames
+    })
+}
+
+/// Write a stereo f32 buffer to a 16-bit PCM WAV file. Pure-Rust — no
+/// `hound` dep needed for this much.
+fn write_stereo_wav(path: &Path, samples: &[f32], sample_rate: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    let num_samples = samples.len() as u32;
+    let byte_rate = sample_rate * 2 * 16 / 8;
+    let block_align = 2u16 * 16 / 8;
+    let data_size = num_samples * 2;
+    let chunk_size = 36 + data_size;
+
+    f.write_all(b"RIFF")?;
+    f.write_all(&chunk_size.to_le_bytes())?;
+    f.write_all(b"WAVE")?;
+    // fmt chunk
+    f.write_all(b"fmt ")?;
+    f.write_all(&16u32.to_le_bytes())?;
+    f.write_all(&1u16.to_le_bytes())?; // PCM
+    f.write_all(&2u16.to_le_bytes())?; // 2 channels
+    f.write_all(&sample_rate.to_le_bytes())?;
+    f.write_all(&byte_rate.to_le_bytes())?;
+    f.write_all(&block_align.to_le_bytes())?;
+    f.write_all(&16u16.to_le_bytes())?; // bits per sample
+    // data chunk
+    f.write_all(b"data")?;
+    f.write_all(&data_size.to_le_bytes())?;
+    for &s in samples {
+        let clamped = s.clamp(-1.0, 1.0);
+        let int = (clamped * i16::MAX as f32) as i16;
+        f.write_all(&int.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_scene_picks_right_index() {
+        let comp = Composition {
+            width: 64, height: 64, fps: 30, duration_frames: 30,
+            scenes: vec![
+                SceneSpec {
+                    html_path: PathBuf::from("a.html"),
+                    start_frame: 0, duration_frames: 10, motion: vec![],
+                },
+                SceneSpec {
+                    html_path: PathBuf::from("b.html"),
+                    start_frame: 10, duration_frames: 10, motion: vec![],
+                },
+            ],
+            audio_cues: vec![],
+        };
+        assert_eq!(active_scene(&comp, 0), Some(0));
+        assert_eq!(active_scene(&comp, 9), Some(0));
+        assert_eq!(active_scene(&comp, 10), Some(1));
+        assert_eq!(active_scene(&comp, 19), Some(1));
+        assert_eq!(active_scene(&comp, 20), None);
+    }
+
+    #[test]
+    fn scene_overflow_detected() {
+        let comp = Composition {
+            width: 64, height: 64, fps: 30, duration_frames: 10,
+            scenes: vec![SceneSpec {
+                html_path: PathBuf::from("a.html"),
+                start_frame: 5, duration_frames: 10, motion: vec![],
+            }],
+            audio_cues: vec![],
+        };
+        let err = render_composition(
+            &comp,
+            Path::new("."),
+            Path::new("/tmp/gamut-overflow.mp4"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RenderOfflineError::SceneOverflow(_, 15, 10)));
+    }
+
+    #[test]
+    fn renders_two_scenes_back_to_back() {
+        // Write two scene HTML files.
+        let tmp = std::env::temp_dir().join("gamut-orchestrator-test");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("a.html"),
+            r#"<!doctype html><html><body style="background:#0a0">A</body></html>"#,
+        ).unwrap();
+        std::fs::write(
+            tmp.join("b.html"),
+            r#"<!doctype html><html><body style="background:#00a">B</body></html>"#,
+        ).unwrap();
+
+        let comp = Composition {
+            width: 64, height: 64, fps: 30, duration_frames: 6,
+            scenes: vec![
+                SceneSpec {
+                    html_path: PathBuf::from("a.html"),
+                    start_frame: 0, duration_frames: 3, motion: vec![],
+                },
+                SceneSpec {
+                    html_path: PathBuf::from("b.html"),
+                    start_frame: 3, duration_frames: 3, motion: vec![],
+                },
+            ],
+            audio_cues: vec![],
+        };
+        let out = tmp.join("out.mp4");
+        let stats = render_composition(&comp, &tmp, &out).expect("render");
+        assert_eq!(stats.video_frames, 6);
+        assert!(stats.mp4_bytes > 100);
+        assert_eq!(stats.audio_samples_per_channel, 0);
+    }
+}
