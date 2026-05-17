@@ -21,7 +21,7 @@ pub use pixels::{
     ContrastResult, FramePixels,
 };
 pub use scene_graph::{
-    bbox_of, in_safe_area, transform_inherits, visibility_of, BboxResult,
-    SafeAreaResult, TransformInheritsResult,
+    bbox_of, in_safe_area, no_overlap, transform_inherits, visibility_of, BboxResult,
+    OverlapPair, OverlapResult, SafeAreaResult, TransformInheritsResult,
 };
 pub use snapshot::{FrameSnapshot, NodeSnapshot, Rect, VisibilityVerdict};

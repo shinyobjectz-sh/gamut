@@ -10,8 +10,8 @@
 use clap::{Parser, Subcommand};
 use gamut::query::{
     banding, bbox_of, color_at, color_in, contrast, events_from_composition, in_safe_area,
-    on_beat, transform_inherits, visibility_of, FramePixels, FrameSnapshot, Rect,
-    ScoredEvent, VisibilityVerdict,
+    no_overlap, on_beat, transform_inherits, visibility_of, FramePixels, FrameSnapshot,
+    OverlapPair, Rect, ScoredEvent, VisibilityVerdict,
 };
 use gamut::render_offline::{render_composition, Composition};
 use gamut::verify::{verify, Level};
@@ -81,6 +81,11 @@ enum Cmd {
         /// (catches the wb-b53k painter bug pattern).
         #[arg(long)]
         transform_inherits: Option<String>,
+        /// Lint: detect any pair of text-bearing elements whose bboxes
+        /// intersect (typical symptom of negative margins, absolute-position
+        /// math errors, etc.). Excludes ancestor-descendant pairs.
+        #[arg(long)]
+        no_overlap: bool,
         /// Sample one pixel's color. Format: `x,y`.
         #[arg(long, value_name = "X,Y")]
         color_at: Option<String>,
@@ -148,6 +153,7 @@ fn main() -> ExitCode {
             in_safe_area: safe_sel,
             inset,
             transform_inherits: xform_sel,
+            no_overlap: no_overlap_arg,
             color_at: color_at_arg,
             color_in: color_in_arg,
             max_de,
@@ -166,6 +172,7 @@ fn main() -> ExitCode {
             safe_sel,
             inset,
             xform_sel,
+            no_overlap: no_overlap_arg,
             color_at: color_at_arg,
             color_in: color_in_arg,
             max_de,
@@ -290,6 +297,11 @@ enum QueryEntry {
         affected_ancestors: Vec<usize>,
         exec_ms: u128,
     },
+    NoOverlap {
+        ok: bool,
+        overlaps: Vec<OverlapPair>,
+        exec_ms: u128,
+    },
     ColorAt {
         ok: bool,
         x: i32,
@@ -346,6 +358,7 @@ struct QueryArgs {
     safe_sel: Option<String>,
     inset: f32,
     xform_sel: Option<String>,
+    no_overlap: bool,
     color_at: Option<String>,
     color_in: Option<String>,
     max_de: f32,
@@ -391,6 +404,7 @@ fn run_query(args: QueryArgs) -> ExitCode {
         || args.visible.is_some()
         || args.safe_sel.is_some()
         || args.xform_sel.is_some()
+        || args.no_overlap
         || args.color_at.is_some()
         || args.color_in.is_some()
         || args.contrast.is_some()
@@ -467,6 +481,16 @@ fn run_query(args: QueryArgs) -> ExitCode {
             ok: r.ok,
             selector: r.selector,
             affected_ancestors: r.affected_ancestors,
+            exec_ms: t.elapsed().as_millis(),
+        });
+    }
+    if args.no_overlap {
+        let t = Instant::now();
+        let r = no_overlap(&snap);
+        if r.ok { passed += 1 } else { failed += 1 }
+        entries.push(QueryEntry::NoOverlap {
+            ok: r.ok,
+            overlaps: r.overlaps,
             exec_ms: t.elapsed().as_millis(),
         });
     }

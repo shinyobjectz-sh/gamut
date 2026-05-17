@@ -38,6 +38,37 @@ pub struct SafeAreaResult {
     pub inset: f32,
 }
 
+/// Result of a text-overlap check. Detects pairs of text-bearing elements
+/// whose layout bboxes intersect without one containing the other — typical
+/// symptom of accidental negative margins, absolute-positioning math errors,
+/// or fixed-height containers that get content overflow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlapResult {
+    /// True when no overlapping text pairs were found.
+    pub ok: bool,
+    /// One entry per overlapping pair (root-first ordering by node id).
+    pub overlaps: Vec<OverlapPair>,
+}
+
+/// One pair of overlapping text elements.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlapPair {
+    /// First node's CSS id (or `node-<id>` fallback).
+    pub a: String,
+    /// First node's bbox.
+    pub a_bbox: Rect,
+    /// First node's text content (truncated to 60 chars).
+    pub a_text: String,
+    /// Second node's CSS id.
+    pub b: String,
+    /// Second node's bbox.
+    pub b_bbox: Rect,
+    /// Second node's text content.
+    pub b_text: String,
+    /// Area of the intersection, in square pixels.
+    pub overlap_area: f32,
+}
+
 /// Result of a transform-propagation check. The painter bug wb-b53k means
 /// descendants don't pick up ancestor CSS transforms; this query verifies
 /// the element WOULD be at the right place if the painter respected the
@@ -140,6 +171,87 @@ pub fn in_safe_area(snap: &FrameSnapshot, selector: &str, inset: f32) -> SafeAre
         bbox,
         safe_area: safe,
         inset,
+    }
+}
+
+/// Find any pair of text-bearing elements whose bboxes intersect without
+/// one being an ancestor of the other. Catches accidental layout collisions
+/// — overlapping headlines, captions colliding with image overlays, broken
+/// grid math, etc. Cheap (O(n²) over text nodes, typically n<20 per scene).
+pub fn no_overlap(snap: &FrameSnapshot) -> OverlapResult {
+    // Collect text-bearing leaf elements (have non-empty text + no element children).
+    let text_nodes: Vec<&NodeSnapshot> = snap
+        .nodes
+        .iter()
+        .filter(|n| n.text.is_some() && n.bbox.has_area())
+        .collect();
+
+    // Build ancestor lookup so we can exclude container-content pairs (a
+    // parent div's bbox legitimately encompasses its child's text).
+    let parent_of: std::collections::HashMap<usize, Option<usize>> =
+        snap.nodes.iter().map(|n| (n.id, n.parent)).collect();
+    let is_ancestor = |maybe_anc: usize, mut start: usize| -> bool {
+        while let Some(&p) = parent_of.get(&start) {
+            match p {
+                Some(pp) => {
+                    if pp == maybe_anc {
+                        return true;
+                    }
+                    start = pp;
+                }
+                None => return false,
+            }
+        }
+        false
+    };
+
+    let mut overlaps = Vec::new();
+    for i in 0..text_nodes.len() {
+        for j in (i + 1)..text_nodes.len() {
+            let a = text_nodes[i];
+            let b = text_nodes[j];
+            if !a.bbox.intersects(b.bbox) {
+                continue;
+            }
+            if is_ancestor(a.id, b.id) || is_ancestor(b.id, a.id) {
+                continue;
+            }
+            overlaps.push(OverlapPair {
+                a: a.element_id.clone().unwrap_or_else(|| format!("node-{}", a.id)),
+                a_bbox: a.bbox,
+                a_text: truncate(a.text.as_deref().unwrap_or(""), 60),
+                b: b.element_id.clone().unwrap_or_else(|| format!("node-{}", b.id)),
+                b_bbox: b.bbox,
+                b_text: truncate(b.text.as_deref().unwrap_or(""), 60),
+                overlap_area: rect_intersect_area(a.bbox, b.bbox),
+            });
+        }
+    }
+    OverlapResult {
+        ok: overlaps.is_empty(),
+        overlaps,
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn rect_intersect_area(a: Rect, b: Rect) -> f32 {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.w).min(b.x + b.w);
+    let y1 = (a.y + a.h).min(b.y + b.h);
+    if x1 <= x0 || y1 <= y0 {
+        0.0
+    } else {
+        (x1 - x0) * (y1 - y0)
     }
 }
 
@@ -352,6 +464,63 @@ mod tests {
         let r = transform_inherits(&snap, "#hero");
         assert!(r.ok, "no ancestor has a transform; query should be ok");
         assert!(r.affected_ancestors.is_empty());
+    }
+
+    #[test]
+    fn no_overlap_passes_on_clean_layout() {
+        let dir = std::env::temp_dir().join("gamut-query-overlap-clean");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("scene.html"),
+            r#"<!doctype html><html><head><style>
+                html, body { margin:0; padding:0; }
+                #a { position:absolute; top:50px; left:50px; }
+                #b { position:absolute; top:200px; left:50px; }
+            </style></head><body><div id="a">A</div><div id="b">B</div></body></html>"#,
+        ).unwrap();
+        let (comp, root) = comp_with(
+            SceneSpec {
+                html_path: PathBuf::from("scene.html"),
+                start_frame: 0, duration_frames: 30, motion: vec![],
+            },
+            &dir,
+        );
+        let snap = snapshot_serial(&comp, &root, 0.5);
+        let r = no_overlap(&snap);
+        assert!(r.ok, "non-overlapping siblings should pass, got {:?}", r.overlaps);
+    }
+
+    #[test]
+    fn no_overlap_flags_collision() {
+        let dir = std::env::temp_dir().join("gamut-query-overlap-collide");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two absolutely-positioned text divs sharing the same coords.
+        std::fs::write(
+            dir.join("scene.html"),
+            r#"<!doctype html><html><head><style>
+                html, body { margin:0; padding:0; }
+                #title { position:absolute; top:300px; left:400px; font-size: 64px; }
+                #subtitle { position:absolute; top:320px; left:420px; font-size: 32px; }
+            </style></head><body><div id="title">Hello</div><div id="subtitle">World</div></body></html>"#,
+        ).unwrap();
+        let (comp, root) = comp_with(
+            SceneSpec {
+                html_path: PathBuf::from("scene.html"),
+                start_frame: 0, duration_frames: 30, motion: vec![],
+            },
+            &dir,
+        );
+        let snap = snapshot_serial(&comp, &root, 0.5);
+        let r = no_overlap(&snap);
+        assert!(!r.ok, "overlapping siblings should be flagged");
+        assert!(!r.overlaps.is_empty());
+        let pair = &r.overlaps[0];
+        assert!(pair.overlap_area > 0.0);
+        assert!(
+            (pair.a == "title" && pair.b == "subtitle") ||
+            (pair.a == "subtitle" && pair.b == "title"),
+            "expected title+subtitle pair, got {:?} vs {:?}", pair.a, pair.b
+        );
     }
 
     #[test]
