@@ -36,6 +36,8 @@ export async function lintDocument(
   lintCompositions(doc, findings);
   lintTimeline(doc, findings);
   lintDuplicateIds(doc, findings);
+  lintTimelineCoverage(doc, findings);
+  lintAudioCoverage(doc, findings);
 
   // File-existence checks are async; do them in a second pass.
   if (opts.fileExists) {
@@ -314,6 +316,197 @@ async function lintFileRefs(
       }
     }
   }
+}
+
+/**
+ * Walk the renderable track items (clip / scene / include) and flag
+ * places where the visible canvas would be empty:
+ *
+ *   - leading gap   — no renderable active during frame 0
+ *   - trailing gap  — no renderable active during the last frames
+ *   - internal gap  — a stretch of > GAP_THRESHOLD_FRAMES (default
+ *     half a second) anywhere in the middle where nothing renderable
+ *     is active
+ *
+ * Audio cues and <gm-adjustment> overlays don't count — they're
+ * atmospheric layers. A "renderable" item is something that puts
+ * pixels on the canvas: clip (video/image), scene (HTML), or include
+ * (nested composition).
+ *
+ * All findings are warnings — the runtime renders the void as black,
+ * which may be intentional (dramatic silence before the first beat).
+ * The check surfaces the choice rather than blocking it.
+ */
+function lintTimelineCoverage(doc: GamutDoc, out: LintFinding[]): void {
+  const fps = doc.fps;
+  if (!Number.isInteger(fps) || fps <= 0) return;
+
+  let durationFrames: number;
+  try {
+    durationFrames = parseTime(doc.timeline.duration, fps).frames;
+  } catch {
+    return;
+  }
+  if (durationFrames <= 0) return;
+
+  const RENDERABLE = new Set<TrackItem["kind"]>(["clip", "scene", "include"]);
+  const intervals: Array<{ start: number; end: number }> = [];
+  for (const track of doc.timeline.tracks) {
+    for (const item of track.items) {
+      if (!RENDERABLE.has(item.kind)) continue;
+      let start: number;
+      try {
+        start = parseTime(item.start, fps).frames;
+      } catch {
+        continue;
+      }
+      const end = endFrameOf(item, start, fps);
+      if (end === null) continue;
+      intervals.push({ start: Math.max(0, start), end: Math.min(durationFrames, end) });
+    }
+  }
+  if (intervals.length === 0) {
+    out.push({
+      severity: "warning",
+      code: "timeline-no-renderable",
+      message: `timeline has no <gm-clip>, <gm-scene>, or <gm-include> — the viewer sees a black frame for all ${durationFrames} frames`,
+      at: "gm-timeline",
+    });
+    return;
+  }
+
+  // Sort + merge overlapping intervals.
+  intervals.sort((a, b) => a.start - b.start);
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const iv of intervals) {
+    const last = merged[merged.length - 1];
+    if (last && iv.start <= last.end) {
+      last.end = Math.max(last.end, iv.end);
+    } else {
+      merged.push({ ...iv });
+    }
+  }
+
+  // Leading gap.
+  if (merged[0].start > 0) {
+    out.push({
+      severity: "warning",
+      code: "timeline-leading-gap",
+      message: `no renderable item active from frame 0 to ${merged[0].start} (${secStr(merged[0].start, fps)}) — the comp opens on a black frame`,
+      at: "gm-timeline",
+    });
+  }
+
+  // Trailing gap.
+  const tail = merged[merged.length - 1];
+  if (tail.end < durationFrames) {
+    out.push({
+      severity: "warning",
+      code: "timeline-trailing-gap",
+      message: `no renderable item active from frame ${tail.end} (${secStr(tail.end, fps)}) to ${durationFrames} (${secStr(durationFrames, fps)}) — the comp ends on a black frame`,
+      at: "gm-timeline",
+    });
+  }
+
+  // Internal gaps > half a second.
+  const GAP_THRESHOLD = Math.max(1, Math.floor(fps / 2));
+  for (let i = 0; i < merged.length - 1; i++) {
+    const gapStart = merged[i].end;
+    const gapEnd = merged[i + 1].start;
+    const gapLen = gapEnd - gapStart;
+    if (gapLen >= GAP_THRESHOLD) {
+      out.push({
+        severity: "warning",
+        code: "timeline-internal-gap",
+        message: `no renderable item active from frame ${gapStart} (${secStr(gapStart, fps)}) to ${gapEnd} (${secStr(gapEnd, fps)}) — ${gapLen} frame${gapLen === 1 ? "" : "s"} of black canvas`,
+        at: "gm-timeline",
+      });
+    }
+  }
+}
+
+/**
+ * If the comp declares ANY <gm-audio> cues, check that they cover
+ * the start and end of the timeline. A leading silence > half a
+ * second often feels like a late start; a trailing silence often
+ * feels like the comp "ended early" before the visuals wrap.
+ *
+ * Skipped when there are zero audio cues — silent video is fine and
+ * a deliberate choice, not a bug.
+ */
+function lintAudioCoverage(doc: GamutDoc, out: LintFinding[]): void {
+  const fps = doc.fps;
+  if (!Number.isInteger(fps) || fps <= 0) return;
+
+  let durationFrames: number;
+  try {
+    durationFrames = parseTime(doc.timeline.duration, fps).frames;
+  } catch {
+    return;
+  }
+  if (durationFrames <= 0) return;
+
+  const audioIntervals: Array<{ start: number; end: number }> = [];
+  for (const track of doc.timeline.tracks) {
+    for (const item of track.items) {
+      if (item.kind !== "audio") continue;
+      let start: number;
+      try {
+        start = parseTime(item.start, fps).frames;
+      } catch {
+        continue;
+      }
+      const end = endFrameOf(item, start, fps);
+      if (end === null) continue;
+      audioIntervals.push({ start: Math.max(0, start), end: Math.min(durationFrames, end) });
+    }
+  }
+  if (audioIntervals.length === 0) return;
+
+  audioIntervals.sort((a, b) => a.start - b.start);
+  const first = audioIntervals[0].start;
+  const last = audioIntervals.reduce((acc, iv) => Math.max(acc, iv.end), 0);
+  const GAP_THRESHOLD = Math.max(1, Math.floor(fps / 2));
+
+  if (first >= GAP_THRESHOLD) {
+    out.push({
+      severity: "warning",
+      code: "audio-leading-silence",
+      message: `audio first enters at frame ${first} (${secStr(first, fps)}) — viewers hear ${secStr(first, fps)} of silence before any sound. If intentional (dramatic pause), ignore.`,
+      at: "gm-timeline",
+    });
+  }
+  if (durationFrames - last >= GAP_THRESHOLD) {
+    out.push({
+      severity: "warning",
+      code: "audio-trailing-silence",
+      message: `audio ends at frame ${last} (${secStr(last, fps)}) but timeline runs to ${durationFrames} (${secStr(durationFrames, fps)}) — the final ${secStr(durationFrames - last, fps)} plays silently. If intentional, ignore; otherwise extend the audio or the cue's duration.`,
+      at: "gm-timeline",
+    });
+  }
+}
+
+/** Resolve an item's end frame from its declared duration OR (for clips) in/out range. */
+function endFrameOf(item: TrackItem, startFrame: number, fps: number): number | null {
+  if (item.duration) {
+    try {
+      return startFrame + parseTime(item.duration, fps).frames;
+    } catch {
+      return null;
+    }
+  }
+  if (item.kind === "clip" && item.in && item.out) {
+    try {
+      return startFrame + parseTime(item.out, fps).frames - parseTime(item.in, fps).frames;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function secStr(frame: number, fps: number): string {
+  return `${(frame / fps).toFixed(2)}s`;
 }
 
 /**

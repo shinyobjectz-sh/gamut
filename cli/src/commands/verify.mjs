@@ -145,16 +145,27 @@ export async function verify(args) {
       });
     });
 
-    // Build chronological sample queue: three points per scene (start,
-    // mid, end-1). Walking in time order means the fake clock advances
-    // monotonically — wall-clock GSAP scenes get the correct elapsed
-    // time at each sample, AND gamut.onTick-driven scenes get the
-    // right per-frame state via the seekFrame call.
+    // Build chronological sample queue: four points per scene (start,
+    // mid, pre-end, end). Walking in time order means the fake clock
+    // advances monotonically — wall-clock GSAP scenes get the
+    // correct elapsed time at each sample, AND gamut.onTick-driven
+    // scenes get the right per-frame state via the seekFrame call.
+    // The pre-end sample (200ms before scene-end) is compared
+    // against end to detect static tails (hard-cut bugs).
+    const preEndDeltaFrames = Math.max(1, Math.floor(meta.fps * 0.2));
     const sampleQueue = [];
     for (const sw of sceneWindows) {
+      const endFrame = Math.max(sw.startFrame, sw.endFrame - 1);
+      const preEndFrame = Math.max(sw.startFrame, endFrame - preEndDeltaFrames);
       sampleQueue.push({ sceneId: sw.id, frame: sw.startFrame, label: "start" });
       sampleQueue.push({ sceneId: sw.id, frame: sw.midFrame, label: "mid" });
-      sampleQueue.push({ sceneId: sw.id, frame: Math.max(sw.startFrame, sw.endFrame - 1), label: "end" });
+      // Only add preEnd if it's distinct from start (very short scenes
+      // would otherwise produce duplicate samples and a false-positive
+      // hard-cut warning).
+      if (preEndFrame > sw.midFrame) {
+        sampleQueue.push({ sceneId: sw.id, frame: preEndFrame, label: "preEnd" });
+      }
+      sampleQueue.push({ sceneId: sw.id, frame: endFrame, label: "end" });
     }
     sampleQueue.sort((a, b) => a.frame - b.frame);
 
@@ -217,11 +228,26 @@ export async function verify(args) {
           at: `gm-scene[id=${sw.id}]`,
         });
       }
+      // Compute the "has overlapping follower scene" predicate once;
+      // it's reused by scene-ends-invisible (suppress when overlap
+      // means the fade was intentional handoff), subject-ends-invisible
+      // (same), and scene-hard-cut (warn ONLY when no overlap).
+      const tailStart = sw.endFrame - preEndDeltaFrames;
+      const hasOverlap = sceneWindows.some((other) => {
+        if (other.id === sw.id) return false;
+        const activeDuringTail = other.startFrame < sw.endFrame && other.endFrame > tailStart;
+        if (!activeDuringTail) return false;
+        const isContinuousBackground = other.startFrame <= sw.startFrame && other.endFrame >= sw.endFrame;
+        return !isContinuousBackground;
+      });
+
       // Animation actually animates? Compare layouts between start
       // and mid; if identical AND mid is fully opaque, that's fine
       // (static scene); if start equals end AND end is invisible,
-      // that's likely an animation ending at opacity 0.
-      if (sampleEnd.maxOpacity < 0.05) {
+      // that's likely an animation ending at opacity 0 — UNLESS
+      // there's an overlapping follower scene, in which case fading
+      // out is the intentional handoff pattern.
+      if (sampleEnd.maxOpacity < 0.05 && !hasOverlap) {
         findings.push({
           severity: "warning",
           code: "scene-ends-invisible",
@@ -232,19 +258,55 @@ export async function verify(args) {
       // Per-element fade-out check — catches the case where ONE
       // named element (e.g. `.title`) ends invisible while others
       // stay visible. The agent likely wrote gsap.to(...,{opacity:0})
-      // when they meant gsap.from(...).
-      for (const e of sampleEnd.elements) {
-        if (e.opacity >= 0.05) continue;
-        // Cross-reference against the start sample — only flag if the
-        // element started visible (so genuinely-decorative fades-to-0
-        // overlays aren't false positives).
-        const startMatch = sampleStart.elements.find((s) => s.key === e.key);
-        if (!startMatch || startMatch.opacity < 0.05) continue;
+      // when they meant gsap.from(...). Also suppressed when there's
+      // an overlapping follower scene (intentional exit fade).
+      if (!hasOverlap) {
+        for (const e of sampleEnd.elements) {
+          if (e.opacity >= 0.05) continue;
+          // Cross-reference against the start sample — only flag if the
+          // element started visible (so genuinely-decorative fades-to-0
+          // overlays aren't false positives).
+          const startMatch = sampleStart.elements.find((s) => s.key === e.key);
+          if (!startMatch || startMatch.opacity < 0.05) continue;
+          findings.push({
+            severity: "warning",
+            code: "subject-ends-invisible",
+            message: `scene '${sw.id}': element ${e.selector} ends at opacity ${e.opacity.toFixed(2)} (started visible at ${startMatch.opacity.toFixed(2)} — likely a fade-out where a fade-in was intended)`,
+            at: `gm-scene[id=${sw.id}] ${e.selector}`,
+          });
+        }
+      }
+      // Hard-cut detection: if the scene's last 200ms shows no
+      // rect/opacity change (preEnd === end), AND no following scene
+      // overlaps this scene's last few frames, AND this scene isn't
+      // the terminal scene (one that ends at timeline duration —
+      // nothing to cut TO), the viewer sees a hard cut. The agent
+      // likely wrote gsap.from() for entrance and forgot the
+      // matching gsap.to() exit.
+      const samplePreEnd = bucket.preEnd;
+      // hasOverlap was computed above and reused by the
+      // scene-ends-invisible / subject-ends-invisible suppressions.
+      // Find the terminal frame: the latest endFrame across all
+      // scenes (the last scene in time order). The terminal scene
+      // gets a pass on hard-cut warnings — there's nothing to cut to.
+      const terminalFrame = Math.max(
+        ...sceneWindows.map((s) => s.endFrame),
+        meta.totalFrames,
+      );
+      const isTerminalScene = sw.endFrame >= terminalFrame - preEndDeltaFrames;
+      if (
+        samplePreEnd &&
+        sampleEnd.mounted &&
+        samplePreEnd.rectSig === sampleEnd.rectSig &&
+        samplePreEnd.maxOpacity === sampleEnd.maxOpacity &&
+        !hasOverlap &&
+        !isTerminalScene
+      ) {
         findings.push({
           severity: "warning",
-          code: "subject-ends-invisible",
-          message: `scene '${sw.id}': element ${e.selector} ends at opacity ${e.opacity.toFixed(2)} (started visible at ${startMatch.opacity.toFixed(2)} — likely a fade-out where a fade-in was intended)`,
-          at: `gm-scene[id=${sw.id}] ${e.selector}`,
+          code: "scene-hard-cut",
+          message: `scene '${sw.id}': no motion in the final ${(preEndDeltaFrames / meta.fps).toFixed(2)}s and no following scene overlaps the tail — the viewer sees a hard cut. Add an exit tween (gsap.to(.subject, {opacity:0, …})) or extend the next scene to overlap this one's end.`,
+          at: `gm-scene[id=${sw.id}]`,
         });
       }
       if (sample.rectSig === sampleStart.rectSig && sample.maxOpacity === sampleStart.maxOpacity) {
