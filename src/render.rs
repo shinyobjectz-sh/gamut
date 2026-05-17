@@ -147,9 +147,20 @@ impl Renderer {
         self.backend
     }
 
+    /// Paint the resolved document into RGBA with a transparent background
+    /// (alpha = 0 where no element draws). Use this when compositing the
+    /// HTML output over another image / video frame downstream.
+    pub fn render_transparent(&mut self, doc: &mut BaseDocument) -> Vec<u8> {
+        self.render_inner(doc, false)
+    }
+
     /// Paint the resolved document into RGBA. Reuses the underlying GPU /
     /// CPU renderer between calls — only the scene state is reset.
     pub fn render(&mut self, doc: &mut BaseDocument) -> Vec<u8> {
+        self.render_inner(doc, true)
+    }
+
+    fn render_inner(&mut self, doc: &mut BaseDocument, opaque_white_bg: bool) -> Vec<u8> {
         let w = self.width;
         let h = self.height;
         let bg = Rect::new(0.0, 0.0, w as f64, h as f64);
@@ -160,7 +171,9 @@ impl Renderer {
                 r.reset();
                 r.render_to_vec(
                     |scene| {
-                        scene.fill(Fill::NonZero, Default::default(), Color::WHITE, Default::default(), &bg);
+                        if opaque_white_bg {
+                            scene.fill(Fill::NonZero, Default::default(), Color::WHITE, Default::default(), &bg);
+                        }
                         paint_scene(scene, doc, 1.0, w, h, 0, 0);
                     },
                     &mut self.buf,
@@ -171,7 +184,9 @@ impl Renderer {
                 r.reset();
                 r.render_to_vec(
                     |scene| {
-                        scene.fill(Fill::NonZero, Default::default(), Color::WHITE, Default::default(), &bg);
+                        if opaque_white_bg {
+                            scene.fill(Fill::NonZero, Default::default(), Color::WHITE, Default::default(), &bg);
+                        }
                         paint_scene(scene, doc, 1.0, w, h, 0, 0);
                     },
                     &mut self.buf,

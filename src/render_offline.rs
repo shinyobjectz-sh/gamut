@@ -37,6 +37,7 @@
 
 use crate::audio::{AudioCue, AudioMixer};
 use crate::motion::{MotionScene, PropertyName};
+use crate::query::diff::decode_rgba_frames;
 use crate::render::{load_html_with_base, Renderer};
 use crate::video::{Codec, RgbaFrame, VideoEncoder, VideoError};
 use animato::Easing;
@@ -63,6 +64,13 @@ pub struct SceneSpec {
     /// settled frame to this scene's content.
     #[serde(default)]
     pub transition_in: Option<TransitionSpec>,
+
+    /// Optional MP4 path used as the visible background under the HTML
+    /// overlay. When set, the HTML is rendered with a transparent
+    /// background and alpha-composited over the video clip at the scene's
+    /// local time. The clip loops if the scene is longer than the clip.
+    #[serde(default)]
+    pub video_bg: Option<PathBuf>,
 }
 
 /// Declares a shader transition into a scene. Currently only inline shady
@@ -288,22 +296,19 @@ pub fn render_composition(
                     let runtime_b = scene_state
                         .entry(scene_idx)
                         .or_insert_with(|| build_scene_runtime(scene, root_dir, comp.width, comp.height));
-                    runtime_b.motion.tick(local_t_secs, runtime_b.doc.as_mut());
-                    runtime_b.doc.as_mut().resolve(0.0);
-                    let frame_b = renderer.render(runtime_b.doc.as_mut());
+                    let frame_b = render_scene_frame(runtime_b, &mut renderer, local_frame, local_t_secs);
 
                     // Render frame A — the previous scene at its final
                     // settled frame. (Cheaper than re-ticking; the previous
                     // scene's motion has already settled by definition.)
                     let prev_scene = &comp.scenes[scene_idx - 1];
+                    let prev_last_frame = prev_scene.duration_frames.saturating_sub(1);
                     let prev_last_local =
-                        (prev_scene.duration_frames - 1) as f32 / comp.fps as f32;
+                        prev_last_frame as f32 / comp.fps as f32;
                     let runtime_a = scene_state.entry(scene_idx - 1).or_insert_with(|| {
                         build_scene_runtime(prev_scene, root_dir, comp.width, comp.height)
                     });
-                    runtime_a.motion.tick(prev_last_local, runtime_a.doc.as_mut());
-                    runtime_a.doc.as_mut().resolve(0.0);
-                    let frame_a = renderer.render(runtime_a.doc.as_mut());
+                    let frame_a = render_scene_frame(runtime_a, &mut renderer, prev_last_frame, prev_last_local);
 
                     // Build the pipeline lazily.
                     let pipeline = transitions.entry(scene_idx).or_insert_with(|| {
@@ -322,9 +327,7 @@ pub fn render_composition(
                     let runtime = scene_state
                         .entry(scene_idx)
                         .or_insert_with(|| build_scene_runtime(scene, root_dir, comp.width, comp.height));
-                    runtime.motion.tick(local_t_secs, runtime.doc.as_mut());
-                    runtime.doc.as_mut().resolve(0.0);
-                    renderer.render(runtime.doc.as_mut())
+                    render_scene_frame(runtime, &mut renderer, local_frame, local_t_secs)
                 }
             }
         };
@@ -366,6 +369,9 @@ pub fn render_composition(
 struct SceneRuntime {
     doc: HtmlDocument,
     motion: MotionScene,
+    /// Pre-decoded background-video frames, if the scene has `video_bg`.
+    /// One RGBA buffer per source-clip frame, indexed by `clip_frame_idx`.
+    video_bg_frames: Vec<Vec<u8>>,
 }
 
 fn build_scene_runtime(
@@ -384,6 +390,37 @@ fn build_scene_runtime(
         .ok()
         .map(|u| u.to_string());
     let doc = load_html_with_base(&html, width, height, base_url);
+
+    // Decode the background video once if present. Scales any source size to
+    // our comp's (width, height) via swscale (already happens in
+    // decode_rgba_frames). Frames are RGBA8.
+    let video_bg_frames = if let Some(bg_path) = scene.video_bg.as_ref() {
+        let resolved = root_dir.join(bg_path);
+        // rsmpeg / libavformat wants an absolute path; canonicalize so we
+        // don't depend on cwd matching root_dir.
+        let absolute = std::fs::canonicalize(&resolved).unwrap_or(resolved.clone());
+        match decode_rgba_frames(&absolute) {
+            Ok((vw, vh, frames)) => {
+                if vw != width || vh != height {
+                    eprintln!(
+                        "warning: video_bg {} is {}x{} but comp is {}x{} — using as-is",
+                        absolute.display(), vw, vh, width, height
+                    );
+                }
+                frames
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: video_bg {} decode failed: {e}",
+                    absolute.display()
+                );
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
     let mut motion = MotionScene::new();
     for m in &scene.motion {
         match m.kind {
@@ -409,7 +446,52 @@ fn build_scene_runtime(
             }
         }
     }
-    SceneRuntime { doc, motion }
+    SceneRuntime { doc, motion, video_bg_frames }
+}
+
+/// Sample the scene's video_bg at a given local-scene-frame, looping if the
+/// clip is shorter than the scene. Returns `None` when the scene has no
+/// video_bg.
+fn sample_video_bg(rt: &SceneRuntime, local_frame: u32) -> Option<&[u8]> {
+    if rt.video_bg_frames.is_empty() {
+        return None;
+    }
+    let idx = (local_frame as usize) % rt.video_bg_frames.len();
+    Some(&rt.video_bg_frames[idx])
+}
+
+/// Alpha-composite `fg` over `bg` (standard "over" operator, straight alpha).
+/// Both buffers must be the same dimensions; output has alpha=255.
+fn compose_over(bg: &[u8], fg: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bg.len());
+    for (b, f) in bg.chunks_exact(4).zip(fg.chunks_exact(4)) {
+        let a = f[3] as u32;
+        let inv = 255 - a;
+        out.push(((f[0] as u32 * a + b[0] as u32 * inv) / 255) as u8);
+        out.push(((f[1] as u32 * a + b[1] as u32 * inv) / 255) as u8);
+        out.push(((f[2] as u32 * a + b[2] as u32 * inv) / 255) as u8);
+        out.push(255);
+    }
+    out
+}
+
+/// Render a scene to RGBA — picks the video_bg + transparent HTML compose
+/// path when applicable, falls back to the plain opaque HTML render.
+fn render_scene_frame(
+    runtime: &mut SceneRuntime,
+    renderer: &mut Renderer,
+    local_frame: u32,
+    local_t_secs: f32,
+) -> Vec<u8> {
+    runtime.motion.tick(local_t_secs, runtime.doc.as_mut());
+    runtime.doc.as_mut().resolve(0.0);
+    if let Some(bg) = sample_video_bg(runtime, local_frame) {
+        let bg_owned = bg.to_vec();
+        let fg = renderer.render_transparent(runtime.doc.as_mut());
+        compose_over(&bg_owned, &fg)
+    } else {
+        renderer.render(runtime.doc.as_mut())
+    }
 }
 
 fn active_scene(comp: &Composition, frame: u32) -> Option<usize> {
