@@ -39,6 +39,7 @@ pub mod pexels;
 pub mod pond5;
 pub mod stock;
 pub mod tts;
+pub mod util;
 pub mod video;
 
 pub use stock::{

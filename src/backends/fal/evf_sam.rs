@@ -15,6 +15,7 @@ use crate::backends::fal::FalClient;
 use crate::backends::image::{
     compose, ImageResult, SegmentByTextBackend, SegmentByTextRequest, CLUSTER_SEGMENT,
 };
+use crate::backends::util::{base64_decode, sniff_image_ext};
 use crate::backends::{
     check_budget, mode_label, BackendCallOutcome, BackendError, CostEstimate, RunMode,
 };
@@ -185,49 +186,6 @@ impl SegmentByTextBackend for FalEvfSamAdapter {
             mode: mode_label(mode),
         })
     }
-}
-
-/// Sniff the image file extension from magic bytes. Falls back to png
-/// when unrecognized — apply_mask can usually re-decode common formats.
-fn sniff_image_ext(bytes: &[u8]) -> &'static str {
-    if bytes.len() >= 3 && &bytes[..3] == b"\xff\xd8\xff" {
-        "jpg"
-    } else if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-        "png"
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "webp"
-    } else if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        "gif"
-    } else {
-        "png"
-    }
-}
-
-/// Minimal base64 decoder (no external dep). Handles the standard
-/// alphabet with optional `=` padding.
-fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut buf: u32 = 0;
-    let mut bits = 0u8;
-    for c in s.bytes() {
-        let v: u8 = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
-            other => return Err(format!("invalid base64 char {:#02x}", other)),
-        };
-        buf = (buf << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
-    }
-    Ok(out)
 }
 
 #[derive(Debug, Serialize)]
