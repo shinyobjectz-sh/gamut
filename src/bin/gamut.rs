@@ -325,6 +325,14 @@ enum StoryboardOp {
         /// Optional output path. Without it, JSON goes to stdout.
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Optional pre-rendered music track. When provided, scene
+        /// boundaries snap to detected onsets within ±0.3s.
+        #[arg(long)]
+        onsets: Option<PathBuf>,
+        /// Disable onset snapping even when `--onsets` is given. Use
+        /// when you want raw heuristic durations for comparison.
+        #[arg(long)]
+        no_snap: bool,
     },
     /// Run structural verification gates over a storyboard. Reports
     /// errors + warnings; exit code 1 when any error is found.
@@ -1904,7 +1912,9 @@ fn run_transitions(op: TransitionsOp) -> ExitCode {
 }
 
 fn run_storyboard(op: StoryboardOp) -> ExitCode {
-    use gamut::storyboard::{plan_from_screenplay, verify_storyboard, StoryboardLevel};
+    use gamut::storyboard::{
+        plan_from_screenplay_with_onsets, verify_storyboard, StoryboardLevel,
+    };
     match op {
         StoryboardOp::Plan {
             screenplay,
@@ -1913,6 +1923,8 @@ fn run_storyboard(op: StoryboardOp) -> ExitCode {
             resolution,
             pretty,
             out,
+            onsets,
+            no_snap,
         } => {
             let src = match std::fs::read_to_string(&screenplay) {
                 Ok(s) => s,
@@ -1945,13 +1957,32 @@ fn run_storyboard(op: StoryboardOp) -> ExitCode {
                     return ExitCode::from(3);
                 }
             };
-            let sb = plan_from_screenplay(
+            let onset_times: Option<Vec<f32>> = match (&onsets, no_snap) {
+                (Some(path), false) => {
+                    match gamut::audio::DecodedAudio::decode(path) {
+                        Ok(audio) => {
+                            let onset_ms = gamut::query::beat::detect_onsets_interleaved(
+                                &audio.samples,
+                                audio.sample_rate,
+                            );
+                            Some(onset_ms.iter().map(|&m| m as f32 / 1000.0).collect())
+                        }
+                        Err(e) => {
+                            eprintln!("decode {}: {e}", path.display());
+                            return ExitCode::from(2);
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let sb = plan_from_screenplay_with_onsets(
                 &s,
                 &v,
                 screenplay.display().to_string(),
                 velocity.display().to_string(),
                 fps,
                 res,
+                onset_times.as_deref(),
             );
             let json = if pretty {
                 serde_json::to_string_pretty(&sb)

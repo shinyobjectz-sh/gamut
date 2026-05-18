@@ -137,6 +137,10 @@ pub struct AudioCueSpec {
     pub duck_targets: Vec<String>,
     /// Ducking depth in decibels (positive = louder reduction).
     pub duck_db: f32,
+    /// When true, the mixer snaps `start_frame` to the nearest music
+    /// onset within ±0.3s. Default false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub align_to_beat: bool,
 }
 
 /// Whole composition input.
@@ -353,6 +357,7 @@ pub fn render_composition(
                 fade_out_frames: cue.fade_out_frames as u64,
                 duck_targets: cue.duck_targets.clone(),
                 duck_db: cue.duck_db,
+                align_to_beat: cue.align_to_beat,
             })?;
         }
         let stereo = mixer.render(comp.duration_frames as u64)?;

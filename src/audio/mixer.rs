@@ -10,6 +10,11 @@ use super::errors::AudioError;
 use super::resample::resample_stereo;
 use std::collections::HashMap;
 
+/// Tolerance window for snapping a `align_to_beat` cue's start frame
+/// to a music onset. Matches the storyboard planner's tolerance so the
+/// two layers stay in step.
+const BEAT_ALIGN_TOLERANCE_SECS: f32 = 0.3;
+
 /// Multi-cue audio mixer.
 ///
 /// Renders a stereo f32 buffer for a composition. Cues are loaded once (with
@@ -39,12 +44,15 @@ impl AudioMixer {
     }
 
     /// Add a cue. Decodes the asset file + resamples to project rate.
-    pub fn add_cue(&mut self, cue: AudioCue) -> Result<(), AudioError> {
+    pub fn add_cue(&mut self, mut cue: AudioCue) -> Result<(), AudioError> {
         if self.cues.iter().any(|c| c.cue.id == cue.id) {
             return Err(AudioError::DuplicateCue(cue.id.clone()));
         }
         let decoded = DecodedAudio::decode(&cue.asset_path)?;
         let samples = resample_stereo(&decoded.samples, decoded.sample_rate, self.sample_rate)?;
+        if cue.align_to_beat {
+            self.snap_cue_to_music_onset(&mut cue);
+        }
         self.cues.push(LoadedCue { cue, samples });
         Ok(())
     }
@@ -53,7 +61,7 @@ impl AudioMixer {
     /// that want to control the decode path themselves.
     pub fn add_cue_with_samples(
         &mut self,
-        cue: AudioCue,
+        mut cue: AudioCue,
         samples: Vec<f32>,
         source_rate: u32,
     ) -> Result<(), AudioError> {
@@ -61,8 +69,55 @@ impl AudioMixer {
             return Err(AudioError::DuplicateCue(cue.id.clone()));
         }
         let resampled = resample_stereo(&samples, source_rate, self.sample_rate)?;
+        if cue.align_to_beat {
+            self.snap_cue_to_music_onset(&mut cue);
+        }
         self.cues.push(LoadedCue { cue, samples: resampled });
         Ok(())
+    }
+
+    /// If a music cue is loaded, snap `cue.start_frame` to its nearest
+    /// detected onset within [`BEAT_ALIGN_TOLERANCE_SECS`]. No-op when
+    /// no music cue is present or no onset is close enough.
+    ///
+    /// Music identification: cue id == "music" (preferred) or any cue
+    /// id containing the substring "music" (case-insensitive).
+    fn snap_cue_to_music_onset(&self, cue: &mut AudioCue) {
+        let Some(music) = self.find_music_cue() else { return };
+        let onsets_ms = crate::query::beat::detect_onsets_interleaved(
+            &music.samples,
+            self.sample_rate,
+        );
+        if onsets_ms.is_empty() {
+            return;
+        }
+        let cue_start_ms =
+            (cue.start_frame as f64 * 1000.0 / self.fps as f64) as i64;
+        let music_start_ms =
+            (music.cue.start_frame as f64 * 1000.0 / self.fps as f64) as i64;
+        let tolerance_ms = (BEAT_ALIGN_TOLERANCE_SECS * 1000.0) as i64;
+
+        let mut best: Option<(i64, i64)> = None;
+        for &o in &onsets_ms {
+            let abs_onset_ms = music_start_ms + o as i64;
+            let d = (abs_onset_ms - cue_start_ms).abs();
+            if d <= tolerance_ms && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                best = Some((d, abs_onset_ms));
+            }
+        }
+        if let Some((_, target_ms)) = best {
+            let target_frame = (target_ms.max(0) as f64 * self.fps as f64 / 1000.0) as u64;
+            cue.start_frame = target_frame;
+        }
+    }
+
+    fn find_music_cue(&self) -> Option<&LoadedCue> {
+        if let Some(exact) = self.cues.iter().find(|c| c.cue.id == "music") {
+            return Some(exact);
+        }
+        self.cues
+            .iter()
+            .find(|c| c.cue.id.to_ascii_lowercase().contains("music"))
     }
 
     /// Render the full mix for `duration_frames` of composition output.
@@ -182,6 +237,7 @@ mod tests {
             fade_out_frames: 0,
             duck_targets: vec![],
             duck_db: 0.0,
+            align_to_beat: false,
         }
     }
 
@@ -268,6 +324,89 @@ mod tests {
         mixer.add_cue_with_samples(a, samples.clone(), 48_000).unwrap();
         let r = mixer.add_cue_with_samples(b, samples, 48_000);
         assert!(matches!(r, Err(AudioError::DuplicateCue(_))));
+    }
+
+    /// Build a click-track-shaped signal — a sharp impulse at each
+    /// onset_secs position with silence between. Spectral-flux fires
+    /// hard on these.
+    fn click_track(onsets_secs: &[f32], total_secs: f32, sample_rate: u32) -> Vec<f32> {
+        let n = (total_secs * sample_rate as f32) as usize;
+        let mut out = vec![0.0f32; n * 2];
+        for &t in onsets_secs {
+            let idx = (t * sample_rate as f32) as usize;
+            // Sharp 5ms burst at full amplitude.
+            let burst = (sample_rate as f32 * 0.005) as usize;
+            for k in 0..burst {
+                if idx + k >= n {
+                    break;
+                }
+                let env = 1.0 - (k as f32 / burst as f32);
+                let s = env * if k % 2 == 0 { 0.9 } else { -0.9 };
+                out[(idx + k) * 2] = s;
+                out[(idx + k) * 2 + 1] = s;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn align_to_beat_snaps_vo_to_nearest_onset() {
+        let mut mixer = AudioMixer::new(48_000, 30);
+        // Music with strong onsets at 0.5s, 1.0s, 1.5s, 2.0s.
+        let music = mk_cue("music", 0, 60);
+        let music_samples = click_track(&[0.5, 1.0, 1.5, 2.0], 2.0, 48_000);
+        mixer
+            .add_cue_with_samples(music, music_samples, 48_000)
+            .unwrap();
+
+        // VO requested to start at frame 33 (1.1s @ 30fps) — onset at
+        // 1.0s is 0.1s away (within tolerance), should snap to frame 30.
+        let mut vo = mk_cue("vo", 33, 30);
+        vo.align_to_beat = true;
+        let vo_samples = vec![0.0f32; 48_000];
+        mixer.add_cue_with_samples(vo, vo_samples, 48_000).unwrap();
+
+        let loaded = mixer
+            .cues
+            .iter()
+            .find(|c| c.cue.id == "vo")
+            .expect("vo loaded");
+        assert!(
+            loaded.cue.start_frame.abs_diff(30) <= 1,
+            "vo should snap to frame ~30 (1.0s onset), got {}",
+            loaded.cue.start_frame,
+        );
+    }
+
+    #[test]
+    fn align_to_beat_false_leaves_start_unchanged() {
+        let mut mixer = AudioMixer::new(48_000, 30);
+        let music = mk_cue("music", 0, 60);
+        let music_samples = click_track(&[0.5, 1.0, 1.5, 2.0], 2.0, 48_000);
+        mixer
+            .add_cue_with_samples(music, music_samples, 48_000)
+            .unwrap();
+
+        let vo = mk_cue("vo", 33, 30);
+        // Note: align_to_beat=false (the mk_cue default).
+        let vo_samples = vec![0.0f32; 48_000];
+        mixer.add_cue_with_samples(vo, vo_samples, 48_000).unwrap();
+
+        let loaded = mixer.cues.iter().find(|c| c.cue.id == "vo").unwrap();
+        assert_eq!(loaded.cue.start_frame, 33);
+    }
+
+    #[test]
+    fn align_to_beat_no_music_leaves_start_unchanged() {
+        let mut mixer = AudioMixer::new(48_000, 30);
+        // No music cue loaded.
+        let mut vo = mk_cue("vo", 33, 30);
+        vo.align_to_beat = true;
+        let vo_samples = vec![0.0f32; 48_000];
+        mixer.add_cue_with_samples(vo, vo_samples, 48_000).unwrap();
+
+        let loaded = mixer.cues.iter().find(|c| c.cue.id == "vo").unwrap();
+        assert_eq!(loaded.cue.start_frame, 33);
     }
 
     #[test]
