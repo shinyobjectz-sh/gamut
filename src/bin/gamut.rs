@@ -1029,6 +1029,40 @@ enum ShotOp {
         #[arg(long)]
         pretty: bool,
     },
+    /// Final-pass upscale — the single largest perceived-quality lever
+    /// in the production pipeline (ComfyUI workflow audit, 6/15
+    /// surveyed workflows include one). Routes by input extension:
+    /// images go through SUPIR, video through Topaz video-upscale.
+    Upscale {
+        /// Source asset — local path or URL. `.png`/`.jpg`/`.webp`
+        /// route to SUPIR; `.mp4`/`.mov`/`.webm` route to Topaz video.
+        #[arg(value_name = "INPUT")]
+        input: String,
+        /// Adapter to use. `auto` (default) picks by input extension.
+        /// `seedvr2-7b` is an alias for the Fal Topaz video-upscale
+        /// path (SeedVR2 is not currently hosted on Fal — tracked in
+        /// follow-up).
+        #[arg(long, default_value = "auto", value_name = "seedvr2-7b|supir|auto")]
+        model: String,
+        /// Target spec — `2x`, `4x`, `1080p`, `4k`. Default `2x`.
+        #[arg(long, default_value = "2x")]
+        target: String,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Optional destination path for the upscaled output.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -2571,6 +2605,255 @@ fn run_shot(op: ShotOp) -> ExitCode {
             out,
             pretty,
         ),
+        ShotOp::Upscale {
+            input,
+            model,
+            target,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        } => run_shot_upscale(input, model, target, dry_run, max_cost, cache, out, pretty),
+    }
+}
+
+/// Which adapter the CLI's `auto` mode picks for a given input path.
+/// Pulled out so the dispatch table is unit-testable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpscaleModel {
+    Supir,
+    Seedvr2,
+}
+
+fn pick_model_auto(input: &str) -> Option<UpscaleModel> {
+    let lower = input.split('?').next().unwrap_or(input).to_lowercase();
+    if lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+    {
+        Some(UpscaleModel::Supir)
+    } else if lower.ends_with(".mp4")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".webm")
+        || lower.ends_with(".mkv")
+    {
+        Some(UpscaleModel::Seedvr2)
+    } else {
+        None
+    }
+}
+
+fn resolve_model(model: &str, input: &str) -> Result<UpscaleModel, String> {
+    match model {
+        "supir" => Ok(UpscaleModel::Supir),
+        "seedvr2-7b" | "seedvr2" | "topaz-video" => Ok(UpscaleModel::Seedvr2),
+        "auto" => pick_model_auto(input).ok_or_else(|| {
+            format!("auto mode could not pick a model from input '{input}' (unknown extension)")
+        }),
+        other => Err(format!(
+            "unknown --model '{other}' — want seedvr2-7b | supir | auto"
+        )),
+    }
+}
+
+/// Parsed target spec. `Scale(f)` for `2x`/`4x`, `Resolution(w,h)` for
+/// `1080p`/`4k`/explicit `WxH`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum UpscaleTarget {
+    Scale(f32),
+    Resolution(u32, u32),
+}
+
+fn parse_target(spec: &str) -> Result<UpscaleTarget, String> {
+    let s = spec.trim().to_lowercase();
+    if let Some(num) = s.strip_suffix('x') {
+        return num
+            .parse::<f32>()
+            .map(UpscaleTarget::Scale)
+            .map_err(|_| format!("bad scale target '{spec}'"));
+    }
+    match s.as_str() {
+        "1080p" | "fhd" => Ok(UpscaleTarget::Resolution(1920, 1080)),
+        "4k" | "uhd" => Ok(UpscaleTarget::Resolution(3840, 2160)),
+        "720p" => Ok(UpscaleTarget::Resolution(1280, 720)),
+        _ => {
+            if let Some((w, h)) = s.split_once('x') {
+                if let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) {
+                    return Ok(UpscaleTarget::Resolution(w, h));
+                }
+            }
+            Err(format!("unrecognized --target '{spec}' (want 2x|4x|1080p|4k|WxH)"))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_shot_upscale(
+    input: String,
+    model: String,
+    target: String,
+    dry_run: bool,
+    max_cost: f32,
+    cache: PathBuf,
+    out: Option<PathBuf>,
+    pretty: bool,
+) -> ExitCode {
+    use gamut::backends::fal::{FalClient, FalSupirAdapter, FalTopazVideoUpscaleAdapter};
+    use gamut::backends::image::{UpscaleBackend, UpscaleRequest};
+    use gamut::backends::{BackendError, RunMode};
+
+    let picked = match resolve_model(&model, &input) {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("shot upscale: {msg}");
+            return ExitCode::from(3);
+        }
+    };
+    let target = match parse_target(&target) {
+        Ok(t) => t,
+        Err(msg) => {
+            eprintln!("shot upscale: {msg}");
+            return ExitCode::from(3);
+        }
+    };
+    let mut req = UpscaleRequest::new(input);
+    match target {
+        UpscaleTarget::Scale(s) => req.target_scale = s,
+        UpscaleTarget::Resolution(w, h) => {
+            req.target_resolution = Some((w, h));
+            req.target_scale = 2.0;
+        }
+    }
+    let mode = if dry_run {
+        RunMode::DryRun
+    } else {
+        RunMode::Live {
+            max_cost_usd: max_cost,
+        }
+    };
+    let client = if dry_run {
+        FalClient::with_key("dry-run", &cache)
+    } else {
+        match FalClient::from_env(&cache) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("shot upscale: {e}");
+                if let BackendError::MissingCredential(name) = &e {
+                    eprintln!("set {name} or pass --dry-run to preview.");
+                }
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let outcome = match picked {
+        UpscaleModel::Supir => FalSupirAdapter::new(client).upscale(&req, mode),
+        UpscaleModel::Seedvr2 => FalTopazVideoUpscaleAdapter::new(client).upscale(&req, mode),
+    };
+    match outcome {
+        Ok(outcome) => {
+            if let Some(dest) = out.as_ref() {
+                if outcome.response.output_bytes > 0 {
+                    if let Err(e) = std::fs::copy(&outcome.response.output_path, dest) {
+                        eprintln!(
+                            "copy {} → {}: {e}",
+                            outcome.response.output_path.display(),
+                            dest.display()
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let payload = serde_json::json!({
+                "mode": outcome.mode,
+                "provider": outcome.provider,
+                "request_hash": outcome.request_hash,
+                "cached": outcome.cached,
+                "cost_estimate_usd": outcome.cost_estimate_usd,
+                "result": outcome.response,
+            });
+            let formatted = if pretty {
+                serde_json::to_string_pretty(&payload)
+            } else {
+                serde_json::to_string(&payload)
+            };
+            println!(
+                "{}",
+                formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("shot upscale: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod cli_upscale_tests {
+    use super::*;
+
+    #[test]
+    fn auto_mode_picks_supir_for_images() {
+        assert_eq!(pick_model_auto("foo.png"), Some(UpscaleModel::Supir));
+        assert_eq!(pick_model_auto("https://x/y.JPG"), Some(UpscaleModel::Supir));
+        assert_eq!(pick_model_auto("a.webp?token=x"), Some(UpscaleModel::Supir));
+    }
+
+    #[test]
+    fn auto_mode_picks_seedvr2_for_video() {
+        assert_eq!(pick_model_auto("clip.mp4"), Some(UpscaleModel::Seedvr2));
+        assert_eq!(pick_model_auto("https://x/y.MOV"), Some(UpscaleModel::Seedvr2));
+        assert_eq!(pick_model_auto("a.webm?q=1"), Some(UpscaleModel::Seedvr2));
+    }
+
+    #[test]
+    fn auto_mode_returns_none_for_unknown_ext() {
+        assert_eq!(pick_model_auto("foo.bin"), None);
+        assert_eq!(pick_model_auto("foo"), None);
+    }
+
+    #[test]
+    fn resolve_model_explicit_wins() {
+        assert_eq!(resolve_model("supir", "anything.mp4"), Ok(UpscaleModel::Supir));
+        assert_eq!(resolve_model("seedvr2-7b", "anything.png"), Ok(UpscaleModel::Seedvr2));
+    }
+
+    #[test]
+    fn resolve_model_auto_uses_extension() {
+        assert_eq!(resolve_model("auto", "foo.png"), Ok(UpscaleModel::Supir));
+        assert_eq!(resolve_model("auto", "foo.mp4"), Ok(UpscaleModel::Seedvr2));
+        assert!(resolve_model("auto", "foo").is_err());
+    }
+
+    #[test]
+    fn resolve_model_rejects_unknown() {
+        assert!(resolve_model("magic-upscale", "foo.png").is_err());
+    }
+
+    #[test]
+    fn parse_target_handles_scales() {
+        assert_eq!(parse_target("2x"), Ok(UpscaleTarget::Scale(2.0)));
+        assert_eq!(parse_target("4x"), Ok(UpscaleTarget::Scale(4.0)));
+    }
+
+    #[test]
+    fn parse_target_handles_named_resolutions() {
+        assert_eq!(parse_target("1080p"), Ok(UpscaleTarget::Resolution(1920, 1080)));
+        assert_eq!(parse_target("4k"), Ok(UpscaleTarget::Resolution(3840, 2160)));
+    }
+
+    #[test]
+    fn parse_target_handles_explicit_wxh() {
+        assert_eq!(parse_target("2560x1440"), Ok(UpscaleTarget::Resolution(2560, 1440)));
+    }
+
+    #[test]
+    fn parse_target_rejects_garbage() {
+        assert!(parse_target("biggest").is_err());
+        assert!(parse_target("zx").is_err());
     }
 }
 
