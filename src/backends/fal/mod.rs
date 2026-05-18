@@ -36,6 +36,7 @@ pub mod flux_schnell;
 pub mod kokoro;
 pub mod musicgen;
 pub mod seedream;
+pub mod vision_verify;
 pub mod wan_i2v;
 pub mod wan_t2v;
 
@@ -46,6 +47,7 @@ pub use flux_schnell::FalFluxSchnellAdapter;
 pub use kokoro::FalKokoroAdapter;
 pub use musicgen::FalMusicGenAdapter;
 pub use seedream::FalSeedreamEditAdapter;
+pub use vision_verify::FalVisionVerifyAdapter;
 pub use wan_i2v::FalWanI2vAdapter;
 pub use wan_t2v::FalWanT2vAdapter;
 
