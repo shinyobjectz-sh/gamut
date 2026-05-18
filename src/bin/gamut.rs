@@ -218,6 +218,11 @@ enum Cmd {
         #[command(subcommand)]
         op: DialogueOp,
     },
+    /// Image processing — background removal, conditioning prep.
+    Image {
+        #[command(subcommand)]
+        op: ImageOp,
+    },
     /// Music generation — reference-conditioned (MusicGen / Stable
     /// Audio via Fal) and structured (Suno / Udio, planned). Closes
     /// the velocity-curve loop end-to-end.
@@ -462,6 +467,35 @@ enum DialogueOp {
 }
 
 #[derive(Subcommand)]
+enum ImageOp {
+    /// Remove the background from an image. Returns a PNG with alpha.
+    #[command(name = "bg-remove")]
+    BgRemove {
+        /// URL or local path to the source image. Local paths must be
+        /// reachable by the backend; URLs are passed through directly.
+        image: String,
+        /// Backend identifier. Currently `fal-birefnet`.
+        #[arg(long, default_value = "fal-birefnet")]
+        backend: String,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend permitted.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Optional destination path. When set, the cached PNG is copied here.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ShotOp {
     /// Text-to-video generation across the `Txt2VidGen` cluster
     /// (Fal Wan-T2V primary). Cached by request hash so identical
@@ -498,6 +532,45 @@ enum ShotOp {
         cache: PathBuf,
         /// Optional destination path. When set, the cached MP4 is
         /// copied here.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// Image-to-video — animate a still via a motion prompt
+    /// (`Img2VidGen` cluster, Fal Wan-i2v primary).
+    #[command(name = "img2vid")]
+    Img2Vid {
+        /// URL or local path to the source still.
+        image: String,
+        /// Motion prompt (what the still should *do*).
+        prompt: String,
+        /// Backend identifier. Currently `fal-wan-i2v`.
+        #[arg(long, default_value = "fal-wan-i2v")]
+        backend: String,
+        /// Desired clip duration in seconds (provider may clamp).
+        #[arg(long, default_value_t = 5.0)]
+        duration: f32,
+        /// Aspect ratio.
+        #[arg(long, default_value = "16:9")]
+        aspect: String,
+        /// Negative prompt.
+        #[arg(long)]
+        negative: Option<String>,
+        /// Random seed.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Optional destination path for the rendered MP4.
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// Pretty-print the emitted JSON.
@@ -623,6 +696,7 @@ fn main() -> ExitCode {
         Cmd::Transitions { op } => run_transitions(op),
         Cmd::Shot { op } => run_shot(op),
         Cmd::Dialogue { op } => run_dialogue(op),
+        Cmd::Image { op } => run_image(op),
         Cmd::Music { op } => run_music(op),
     }
 }
@@ -768,6 +842,89 @@ fn run_music(op: MusicOp) -> ExitCode {
     }
 }
 
+fn run_image(op: ImageOp) -> ExitCode {
+    use gamut::backends::fal::{FalBirefnetAdapter, FalClient};
+    use gamut::backends::image::{BgRemoveBackend, BgRemoveRequest};
+    use gamut::backends::{BackendError, RunMode};
+    match op {
+        ImageOp::BgRemove {
+            image,
+            backend,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        } => {
+            let req = BgRemoveRequest::new(image);
+            let mode = if dry_run {
+                RunMode::DryRun
+            } else {
+                RunMode::Live { max_cost_usd: max_cost }
+            };
+            let outcome = match backend.as_str() {
+                "fal-birefnet" => {
+                    let client = if dry_run {
+                        FalClient::with_key("dry-run", &cache)
+                    } else {
+                        match FalClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend fal-birefnet: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = FalBirefnetAdapter::new(client);
+                    adapter.remove_bg(&req, mode)
+                }
+                other => {
+                    eprintln!("unknown --backend '{other}', want fal-birefnet");
+                    return ExitCode::from(3);
+                }
+            };
+            match outcome {
+                Ok(outcome) => {
+                    if let Some(dest) = out.as_ref() {
+                        if outcome.response.image_bytes > 0 {
+                            if let Err(e) = std::fs::copy(&outcome.response.image_path, dest) {
+                                eprintln!(
+                                    "copy {} → {}: {e}",
+                                    outcome.response.image_path.display(),
+                                    dest.display()
+                                );
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    let payload = serde_json::json!({
+                        "mode": outcome.mode,
+                        "provider": outcome.provider,
+                        "request_hash": outcome.request_hash,
+                        "cached": outcome.cached,
+                        "cost_estimate_usd": outcome.cost_estimate_usd,
+                        "result": outcome.response,
+                    });
+                    let formatted = if pretty {
+                        serde_json::to_string_pretty(&payload)
+                    } else {
+                        serde_json::to_string(&payload)
+                    };
+                    println!("{}", formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#)));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("image bg-remove: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+    }
+}
+
 fn run_dialogue(op: DialogueOp) -> ExitCode {
     use gamut::backends::elevenlabs::{ElevenLabsClient, ElevenLabsTtsAdapter};
     use gamut::backends::tts::{TtsRequest, VoiceIdTtsBackend};
@@ -824,8 +981,29 @@ fn run_dialogue(op: DialogueOp) -> ExitCode {
                     let adapter = ElevenLabsTtsAdapter::new(client);
                     adapter.synthesize(&req, mode)
                 }
+                "fal-kokoro" => {
+                    use gamut::backends::fal::{FalClient, FalKokoroAdapter};
+                    let client = if dry_run {
+                        FalClient::with_key("dry-run", &cache)
+                    } else {
+                        match FalClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend fal-kokoro: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!(
+                                        "set {name} or pass --dry-run to preview."
+                                    );
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = FalKokoroAdapter::new(client);
+                    adapter.synthesize(&req, mode)
+                }
                 other => {
-                    eprintln!("unknown --backend '{other}', want elevenlabs");
+                    eprintln!("unknown --backend '{other}', want elevenlabs|fal-kokoro");
                     return ExitCode::from(3);
                 }
             };
@@ -876,7 +1054,7 @@ fn run_dialogue(op: DialogueOp) -> ExitCode {
 }
 
 fn run_shot(op: ShotOp) -> ExitCode {
-    use gamut::backends::fal::{FalClient, FalWanT2vAdapter};
+    use gamut::backends::fal::{FalClient, FalWanI2vAdapter, FalWanT2vAdapter};
     use gamut::backends::pexels::PexelsAdapter;
     use gamut::backends::pond5::Pond5Adapter;
     use gamut::backends::stock::{Orientation, StockSearchBackend, StockSearchRequest};
@@ -971,6 +1149,94 @@ fn run_shot(op: ShotOp) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("shot txt2vid: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        ShotOp::Img2Vid {
+            image,
+            prompt,
+            backend,
+            duration,
+            aspect,
+            negative,
+            seed,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        } => {
+            use gamut::backends::video::{Img2VidGenBackend, Img2VidRequest};
+            let req = Img2VidRequest {
+                image,
+                prompt,
+                negative_prompt: negative,
+                duration_secs: duration,
+                aspect_ratio: aspect,
+                seed,
+            };
+            let mode = if dry_run {
+                RunMode::DryRun
+            } else {
+                RunMode::Live { max_cost_usd: max_cost }
+            };
+            let outcome = match backend.as_str() {
+                "fal-wan-i2v" => {
+                    let client = if dry_run {
+                        FalClient::with_key("dry-run", &cache)
+                    } else {
+                        match FalClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend fal-wan-i2v: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = FalWanI2vAdapter::new(client);
+                    adapter.generate(&req, mode)
+                }
+                other => {
+                    eprintln!("unknown --backend '{other}', want fal-wan-i2v");
+                    return ExitCode::from(3);
+                }
+            };
+            match outcome {
+                Ok(outcome) => {
+                    if let Some(dest) = out.as_ref() {
+                        if outcome.response.video_bytes > 0 {
+                            if let Err(e) = std::fs::copy(&outcome.response.video_path, dest) {
+                                eprintln!(
+                                    "copy {} → {}: {e}",
+                                    outcome.response.video_path.display(),
+                                    dest.display()
+                                );
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    let payload = serde_json::json!({
+                        "mode": outcome.mode,
+                        "provider": outcome.provider,
+                        "request_hash": outcome.request_hash,
+                        "cached": outcome.cached,
+                        "cost_estimate_usd": outcome.cost_estimate_usd,
+                        "result": outcome.response,
+                    });
+                    let formatted = if pretty {
+                        serde_json::to_string_pretty(&payload)
+                    } else {
+                        serde_json::to_string(&payload)
+                    };
+                    println!("{}", formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#)));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("shot img2vid: {e}");
                     ExitCode::from(2)
                 }
             }

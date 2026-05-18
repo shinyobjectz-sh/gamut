@@ -16,6 +16,9 @@ use std::path::PathBuf;
 /// Cluster identifier for `Txt2VidGen` — used in cache keys.
 pub const CLUSTER_TXT2VID: &str = "video_txt2vid";
 
+/// Cluster identifier for `Img2VidGen` — used in cache keys.
+pub const CLUSTER_IMG2VID: &str = "video_img2vid";
+
 /// One text-to-video request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Txt2VidRequest {
@@ -80,6 +83,62 @@ pub struct VideoResult {
     /// Random seed the backend reports using (when surfaced).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_used: Option<u64>,
+}
+
+/// One image-to-video request — animates a still via a text motion
+/// prompt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Img2VidRequest {
+    /// Motion prompt — describes what the still should *do* (push in,
+    /// dolly left, particles fall, etc.).
+    pub prompt: String,
+    /// Path or URL to the source still. Adapters that need to upload
+    /// will hash and forward the bytes; URL-accepting providers pass
+    /// it through directly.
+    pub image: String,
+    /// Optional negative prompt (motion to avoid).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_prompt: Option<String>,
+    /// Desired duration in seconds. Models clamp to their max.
+    #[serde(default = "default_duration")]
+    pub duration_secs: f32,
+    /// Aspect ratio hint.
+    #[serde(default = "default_aspect")]
+    pub aspect_ratio: String,
+    /// Optional random seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+}
+
+impl Img2VidRequest {
+    /// Build a minimum-viable request from an image source + motion
+    /// prompt.
+    pub fn new(image: impl Into<String>, prompt: impl Into<String>) -> Self {
+        Self {
+            image: image.into(),
+            prompt: prompt.into(),
+            negative_prompt: None,
+            duration_secs: default_duration(),
+            aspect_ratio: default_aspect(),
+            seed: None,
+        }
+    }
+}
+
+/// Cluster trait shared by every image-to-video adapter.
+pub trait Img2VidGenBackend {
+    /// Provider name (`"fal-wan-i2v"`, …).
+    fn name(&self) -> &'static str;
+
+    /// Estimate the cost.
+    fn estimate_cost(&self, request: &Img2VidRequest) -> CostEstimate;
+
+    /// Animate the still. Returns the cached video path.
+    fn generate(
+        &self,
+        request: &Img2VidRequest,
+        mode: RunMode,
+    ) -> Result<BackendCallOutcome<VideoResult>, BackendError>;
 }
 
 /// Cluster trait shared by every text-to-video adapter.

@@ -29,10 +29,16 @@ use serde::de::DeserializeOwned;
 use std::io::Read;
 use std::path::PathBuf;
 
+pub mod birefnet;
+pub mod kokoro;
 pub mod musicgen;
+pub mod wan_i2v;
 pub mod wan_t2v;
 
+pub use birefnet::FalBirefnetAdapter;
+pub use kokoro::FalKokoroAdapter;
 pub use musicgen::FalMusicGenAdapter;
+pub use wan_i2v::FalWanI2vAdapter;
 pub use wan_t2v::FalWanT2vAdapter;
 
 /// Env var the API key is read from.
