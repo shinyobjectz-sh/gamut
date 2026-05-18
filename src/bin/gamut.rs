@@ -351,6 +351,54 @@ enum StoryboardOp {
         #[arg(long)]
         json: bool,
     },
+    /// Four-panel hero-frame pre-gen (Curious Refuge "lock the look").
+    /// Runs one Seedream / NB-Pro call with a composite prompt covering
+    /// the spot's first 4 distinct shots, returns a single multi-panel
+    /// image, and crops it into individual reference stills written next
+    /// to a `panels.json` shot-id → panel-path manifest. Downstream
+    /// `image scene-still` calls reference the matching panel via
+    /// `--hero-panel-ref` so palette + lighting hold across the spot.
+    #[command(name = "hero-panels")]
+    HeroPanels {
+        /// Path to the storyboard JSON.
+        storyboard: PathBuf,
+        /// Output directory for panel PNGs + `panels.json`. Created
+        /// if missing.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Backend identifier (short alias `seedream` / `nano-banana-pro`
+        /// or fully qualified `fal-seedream-v45-edit` /
+        /// `fal-nano-banana-pro-edit`). Default Seedream (~$0.04 / call).
+        #[arg(long, default_value = "seedream")]
+        backend: String,
+        /// Comma-separated list of public HTTPS reference URLs (style /
+        /// subject anchors). Pass the same refs you'd use on a per-shot
+        /// scene-still — they lock identity alongside the layout prompt.
+        #[arg(long, value_delimiter = ',')]
+        refs: Vec<String>,
+        /// Layout: `1x4` (horizontal strip, default) or `2x2` (grid).
+        #[arg(long, default_value = "1x4")]
+        layout: String,
+        /// Image-size hint passed to the backend. Defaults to the layout
+        /// hint (`landscape_16_9` for 1x4, `square_hd` for 2x2).
+        #[arg(long)]
+        image_size: Option<String>,
+        /// Random seed.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend permitted.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -553,6 +601,12 @@ enum ImageOp {
         /// upload + signing UX ships separately (wb-m9qe).
         #[arg(long, value_delimiter = ',')]
         refs: Vec<String>,
+        /// Optional hero-panel reference URL prepended to `--refs`.
+        /// Used after `gamut storyboard hero-panels` runs to lock
+        /// palette + lighting across per-shot stills. The hero panel
+        /// must be at a fetchable URL (same constraint as `--refs`).
+        #[arg(long)]
+        hero_panel_ref: Option<String>,
         /// Scene prompt — describe environment, lighting, framing.
         #[arg(long)]
         prompt: String,
@@ -1363,6 +1417,7 @@ fn run_image(op: ImageOp) -> ExitCode {
     match op {
         ImageOp::SceneStill {
             refs,
+            hero_panel_ref,
             prompt,
             backend,
             image_size,
@@ -1373,7 +1428,19 @@ fn run_image(op: ImageOp) -> ExitCode {
             out,
             pretty,
         } => {
-            let refs: Vec<String> = refs.into_iter().filter(|s| !s.trim().is_empty()).collect();
+            let mut refs: Vec<String> =
+                refs.into_iter().filter(|s| !s.trim().is_empty()).collect();
+            if let Some(hp) = hero_panel_ref {
+                let hp = hp.trim().to_string();
+                if !hp.is_empty() {
+                    let lo = hp.to_ascii_lowercase();
+                    if !(lo.starts_with("http://") || lo.starts_with("https://")) {
+                        eprintln!("--hero-panel-ref is not an http(s) URL: {hp}");
+                        return ExitCode::from(3);
+                    }
+                    refs.insert(0, hp);
+                }
+            }
             if refs.is_empty() {
                 eprintln!("--refs is empty (need 1-10 HTTPS URLs for seedream, 1-14 for nano-banana-pro)");
                 return ExitCode::from(3);
@@ -3520,7 +3587,263 @@ fn run_storyboard(op: StoryboardOp) -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
+        StoryboardOp::HeroPanels {
+            storyboard,
+            out,
+            backend,
+            refs,
+            layout,
+            image_size,
+            seed,
+            dry_run,
+            max_cost,
+            cache,
+            pretty,
+        } => run_storyboard_hero_panels(
+            storyboard, out, backend, refs, layout, image_size, seed, dry_run, max_cost, cache,
+            pretty,
+        ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_storyboard_hero_panels(
+    storyboard: PathBuf,
+    out: PathBuf,
+    backend: String,
+    refs: Vec<String>,
+    layout: String,
+    image_size: Option<String>,
+    seed: Option<u64>,
+    dry_run: bool,
+    max_cost: f32,
+    cache: PathBuf,
+    pretty: bool,
+) -> ExitCode {
+    use gamut::backends::fal::{FalClient, FalNanoBananaProEditAdapter, FalSeedreamEditAdapter};
+    use gamut::backends::image::{RefConditionedImgGenBackend, RefConditionedImgRequest};
+    use gamut::backends::{BackendError, RunMode};
+    use gamut::storyboard::{
+        build_manifest, compose_prompt, pick_hero_shots, split_composite, PanelLayout,
+    };
+
+    let layout = match PanelLayout::parse(&layout) {
+        Some(l) => l,
+        None => {
+            eprintln!("invalid --layout '{layout}', want 1x4 | 2x2");
+            return ExitCode::from(3);
+        }
+    };
+    let src = match std::fs::read_to_string(&storyboard) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("read {}: {e}", storyboard.display());
+            return ExitCode::from(2);
+        }
+    };
+    let sb: gamut::storyboard::Storyboard = match serde_json::from_str(&src) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("parse {}: {e}", storyboard.display());
+            return ExitCode::from(2);
+        }
+    };
+    let picked = pick_hero_shots(&sb, layout.cell_count());
+    if picked.is_empty() {
+        eprintln!("storyboard has zero shots; nothing to pre-gen");
+        return ExitCode::from(3);
+    }
+    let prompt = compose_prompt(layout, &picked);
+
+    let refs: Vec<String> = refs.into_iter().filter(|s| !s.trim().is_empty()).collect();
+    if let Some(bad) = refs.iter().find(|u| {
+        let lo = u.to_ascii_lowercase();
+        !(lo.starts_with("http://") || lo.starts_with("https://"))
+    }) {
+        eprintln!("--refs entry is not an http(s) URL: {bad}");
+        return ExitCode::from(3);
+    }
+
+    let resolved_backend = match backend.as_str() {
+        "seedream" => "fal-seedream-v45-edit",
+        "nano-banana-pro" | "nbp" => "fal-nano-banana-pro-edit",
+        other => other,
+    };
+    let max_refs = match resolved_backend {
+        "fal-nano-banana-pro-edit" => gamut::backends::fal::nano_banana_pro::MAX_REF_IMAGES,
+        _ => gamut::backends::fal::seedream::MAX_REF_IMAGES,
+    };
+    if refs.len() > max_refs {
+        eprintln!(
+            "--refs has {} entries, max {} for backend '{}'",
+            refs.len(),
+            max_refs,
+            resolved_backend
+        );
+        return ExitCode::from(3);
+    }
+
+    let mut req = RefConditionedImgRequest::new(prompt.clone(), refs.clone());
+    req.image_size = image_size.unwrap_or_else(|| layout.image_size_hint().to_string());
+    req.seed = seed;
+    let mode = if dry_run {
+        RunMode::DryRun
+    } else {
+        RunMode::Live { max_cost_usd: max_cost }
+    };
+
+    if let Err(e) = std::fs::create_dir_all(&out) {
+        eprintln!("mkdir {}: {e}", out.display());
+        return ExitCode::from(2);
+    }
+
+    let outcome = match resolved_backend {
+        "fal-seedream-v45-edit" => {
+            let client = if dry_run {
+                FalClient::with_key("dry-run", &cache)
+            } else {
+                match FalClient::from_env(&cache) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("backend fal-seedream-v45-edit: {e}");
+                        if let BackendError::MissingCredential(name) = &e {
+                            eprintln!("set {name} or pass --dry-run to preview.");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            };
+            let adapter = FalSeedreamEditAdapter::new(client);
+            eprintln!(
+                "hero-panels: backend=fal-seedream-v45-edit panels={} refs={} est=${:.4}",
+                picked.len(),
+                req.image_urls.len(),
+                adapter.estimate_cost(&req).cost_usd
+            );
+            adapter.generate(&req, mode)
+        }
+        "fal-nano-banana-pro-edit" => {
+            let client = if dry_run {
+                FalClient::with_key("dry-run", &cache)
+            } else {
+                match FalClient::from_env(&cache) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("backend fal-nano-banana-pro-edit: {e}");
+                        if let BackendError::MissingCredential(name) = &e {
+                            eprintln!("set {name} or pass --dry-run to preview.");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            };
+            let adapter = FalNanoBananaProEditAdapter::new(client);
+            eprintln!(
+                "hero-panels: backend=fal-nano-banana-pro-edit panels={} refs={} est=${:.4}",
+                picked.len(),
+                req.image_urls.len(),
+                adapter.estimate_cost(&req).cost_usd
+            );
+            adapter.generate(&req, mode)
+        }
+        other => {
+            eprintln!(
+                "unknown --backend '{other}', want one of: \
+                 seedream | fal-seedream-v45-edit | nano-banana-pro | fal-nano-banana-pro-edit"
+            );
+            return ExitCode::from(3);
+        }
+    };
+
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("storyboard hero-panels: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if dry_run || outcome.response.image_bytes == 0 {
+        let payload = serde_json::json!({
+            "mode": outcome.mode,
+            "provider": outcome.provider,
+            "request_hash": outcome.request_hash,
+            "cached": outcome.cached,
+            "cost_estimate_usd": outcome.cost_estimate_usd,
+            "composite_prompt": prompt,
+            "panel_count": picked.len(),
+            "layout": layout,
+        });
+        let formatted = if pretty {
+            serde_json::to_string_pretty(&payload)
+        } else {
+            serde_json::to_string(&payload)
+        };
+        println!("{}", formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#)));
+        return ExitCode::SUCCESS;
+    }
+
+    let composite_dest = out.join("composite.png");
+    if let Err(e) = std::fs::copy(&outcome.response.image_path, &composite_dest) {
+        eprintln!(
+            "copy {} → {}: {e}",
+            outcome.response.image_path.display(),
+            composite_dest.display()
+        );
+        return ExitCode::from(2);
+    }
+
+    let panel_paths = match split_composite(&composite_dest, &out, layout, picked.len()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("split composite: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let manifest = build_manifest(layout, composite_dest.clone(), &picked, panel_paths);
+    let manifest_path = out.join("panels.json");
+    let manifest_json = if pretty {
+        serde_json::to_string_pretty(&manifest)
+    } else {
+        serde_json::to_string(&manifest)
+    };
+    let manifest_json = match manifest_json {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("serialize panels.json: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = std::fs::write(&manifest_path, &manifest_json) {
+        eprintln!("write {}: {e}", manifest_path.display());
+        return ExitCode::from(2);
+    }
+
+    eprintln!(
+        "wrote {} ({} panels) + {}",
+        composite_dest.display(),
+        manifest.panels.len(),
+        manifest_path.display(),
+    );
+
+    let payload = serde_json::json!({
+        "mode": outcome.mode,
+        "provider": outcome.provider,
+        "request_hash": outcome.request_hash,
+        "cached": outcome.cached,
+        "cost_estimate_usd": outcome.cost_estimate_usd,
+        "composite": composite_dest,
+        "manifest": manifest_path,
+        "panel_count": manifest.panels.len(),
+        "layout": layout,
+    });
+    let formatted = if pretty {
+        serde_json::to_string_pretty(&payload)
+    } else {
+        serde_json::to_string(&payload)
+    };
+    println!("{}", formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#)));
+    ExitCode::SUCCESS
 }
 
 fn parse_resolution(s: &str) -> Option<[u32; 2]> {

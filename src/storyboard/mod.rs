@@ -12,9 +12,14 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod hero_panels;
 pub mod plan;
 pub mod verify;
 
+pub use hero_panels::{
+    build_manifest, compose_prompt, pick_hero_shots, shot_prompt_fragment, split_composite,
+    PanelEntry, PanelLayout, PanelManifest, SplitError,
+};
 pub use plan::{plan_from_screenplay, plan_from_screenplay_with_onsets};
 pub use verify::{verify_storyboard, StoryboardFinding, StoryboardLevel};
 
