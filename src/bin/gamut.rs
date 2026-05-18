@@ -183,6 +183,13 @@ enum Cmd {
         #[command(subcommand)]
         op: VelocityOp,
     },
+    /// Storyboard tools — plan a draft storyboard from a screenplay +
+    /// velocity profile (no LLM; agent fills in via separate skill) and
+    /// run structural verification gates. Per the PRD §5–6.
+    Storyboard {
+        #[command(subcommand)]
+        op: StoryboardOp,
+    },
 }
 
 #[derive(Subcommand)]
@@ -251,6 +258,39 @@ enum VelocityOp {
         /// Optional output SVG path. Without it, SVG goes to stdout.
         #[arg(short, long)]
         out: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum StoryboardOp {
+    /// Plan a draft storyboard from a screenplay + velocity profile.
+    Plan {
+        /// Path to the Fountain source file.
+        screenplay: PathBuf,
+        /// Path to the velocity profile JSON.
+        #[arg(long)]
+        velocity: PathBuf,
+        /// Target FPS for the eventual render. Default 30.
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Output resolution as `WxH`. Default `1920x1080`.
+        #[arg(long, default_value = "1920x1080")]
+        resolution: String,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+        /// Optional output path. Without it, JSON goes to stdout.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Run structural verification gates over a storyboard. Reports
+    /// errors + warnings; exit code 1 when any error is found.
+    Verify {
+        /// Path to the storyboard JSON.
+        storyboard: PathBuf,
+        /// Emit the report as JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -329,7 +369,151 @@ fn main() -> ExitCode {
             run_screenplay_parse(path, pretty)
         }
         Cmd::Velocity { op } => run_velocity(op),
+        Cmd::Storyboard { op } => run_storyboard(op),
     }
+}
+
+fn run_storyboard(op: StoryboardOp) -> ExitCode {
+    use gamut::storyboard::{plan_from_screenplay, verify_storyboard, StoryboardLevel};
+    match op {
+        StoryboardOp::Plan {
+            screenplay,
+            velocity,
+            fps,
+            resolution,
+            pretty,
+            out,
+        } => {
+            let src = match std::fs::read_to_string(&screenplay) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("read {}: {e}", screenplay.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let s = match fountain::parse(&src) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("parse {}: {e}", screenplay.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let v: gamut::velocity::VelocityProfile = match std::fs::read_to_string(&velocity)
+                .map_err(|e| format!("read {}: {e}", velocity.display()))
+                .and_then(|s| serde_json::from_str(&s).map_err(|e| format!("parse velocity: {e}")))
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let res = match parse_resolution(&resolution) {
+                Some(r) => r,
+                None => {
+                    eprintln!("invalid --resolution '{resolution}', want WxH");
+                    return ExitCode::from(3);
+                }
+            };
+            let sb = plan_from_screenplay(
+                &s,
+                &v,
+                screenplay.display().to_string(),
+                velocity.display().to_string(),
+                fps,
+                res,
+            );
+            let json = if pretty {
+                serde_json::to_string_pretty(&sb)
+            } else {
+                serde_json::to_string(&sb)
+            };
+            match (json, out) {
+                (Ok(j), Some(p)) => {
+                    if let Err(e) = std::fs::write(&p, j) {
+                        eprintln!("write {}: {e}", p.display());
+                        return ExitCode::from(2);
+                    }
+                    eprintln!(
+                        "wrote {} — {} scenes, {} shots, {:.1}s",
+                        p.display(),
+                        sb.scenes.len(),
+                        sb.shots.len(),
+                        sb.duration_secs,
+                    );
+                    ExitCode::SUCCESS
+                }
+                (Ok(j), None) => {
+                    println!("{j}");
+                    ExitCode::SUCCESS
+                }
+                (Err(e), _) => {
+                    eprintln!("serialize: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        StoryboardOp::Verify { storyboard, json } => {
+            let src = match std::fs::read_to_string(&storyboard) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("read {}: {e}", storyboard.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let sb: gamut::storyboard::Storyboard = match serde_json::from_str(&src) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("parse {}: {e}", storyboard.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let findings = verify_storyboard(&sb);
+            let mut errors = 0usize;
+            let mut warnings = 0usize;
+            for f in &findings {
+                match f.level {
+                    StoryboardLevel::Error => errors += 1,
+                    StoryboardLevel::Warning => warnings += 1,
+                }
+            }
+            if json {
+                let report = serde_json::json!({
+                    "ok": errors == 0,
+                    "errors": errors,
+                    "warnings": warnings,
+                    "findings": findings,
+                });
+                println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            } else {
+                for f in &findings {
+                    let prefix = match f.level {
+                        StoryboardLevel::Error => "ERROR",
+                        StoryboardLevel::Warning => "WARN ",
+                    };
+                    println!("{prefix}  [{}] {}", f.origin, f.message);
+                }
+                println!();
+                if findings.is_empty() {
+                    println!("✓ clean: 0 errors, 0 warnings");
+                } else if errors == 0 {
+                    println!("◐ {} warning(s), 0 errors", warnings);
+                } else {
+                    println!("✗ {} error(s), {} warning(s)", errors, warnings);
+                }
+            }
+            if errors > 0 {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+    }
+}
+
+fn parse_resolution(s: &str) -> Option<[u32; 2]> {
+    let (w, h) = s.split_once('x')?;
+    Some([w.trim().parse().ok()?, h.trim().parse().ok()?])
 }
 
 fn run_velocity(op: VelocityOp) -> ExitCode {

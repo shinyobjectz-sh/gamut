@@ -34,6 +34,7 @@ pub mod query;
 pub mod render;
 pub mod render_offline;
 pub mod shader;
+pub mod storyboard;
 pub mod velocity;
 pub mod verify;
 pub mod video;
