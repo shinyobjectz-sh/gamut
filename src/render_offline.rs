@@ -296,7 +296,7 @@ pub fn render_composition(
                     let runtime_b = scene_state
                         .entry(scene_idx)
                         .or_insert_with(|| build_scene_runtime(scene, root_dir, comp.width, comp.height));
-                    let frame_b = render_scene_frame(runtime_b, &mut renderer, local_frame, local_t_secs);
+                    let frame_b = render_scene_frame(runtime_b, &mut renderer, local_frame, local_t_secs, comp.fps);
 
                     // Render frame A — the previous scene at its final
                     // settled frame. (Cheaper than re-ticking; the previous
@@ -308,7 +308,7 @@ pub fn render_composition(
                     let runtime_a = scene_state.entry(scene_idx - 1).or_insert_with(|| {
                         build_scene_runtime(prev_scene, root_dir, comp.width, comp.height)
                     });
-                    let frame_a = render_scene_frame(runtime_a, &mut renderer, prev_last_frame, prev_last_local);
+                    let frame_a = render_scene_frame(runtime_a, &mut renderer, prev_last_frame, prev_last_local, comp.fps);
 
                     // Build the pipeline lazily.
                     let pipeline = transitions.entry(scene_idx).or_insert_with(|| {
@@ -327,7 +327,7 @@ pub fn render_composition(
                     let runtime = scene_state
                         .entry(scene_idx)
                         .or_insert_with(|| build_scene_runtime(scene, root_dir, comp.width, comp.height));
-                    render_scene_frame(runtime, &mut renderer, local_frame, local_t_secs)
+                    render_scene_frame(runtime, &mut renderer, local_frame, local_t_secs, comp.fps)
                 }
             }
         };
@@ -372,6 +372,10 @@ struct SceneRuntime {
     /// Pre-decoded background-video frames, if the scene has `video_bg`.
     /// One RGBA buffer per source-clip frame, indexed by `clip_frame_idx`.
     video_bg_frames: Vec<Vec<u8>>,
+    /// Native frame rate of the source clip. Used to map comp-frame
+    /// indices to clip-frame indices time-correctly so a 16fps Wan clip
+    /// composes properly under a 30fps composition.
+    video_bg_native_fps: f32,
 }
 
 fn build_scene_runtime(
@@ -394,31 +398,31 @@ fn build_scene_runtime(
     // Decode the background video once if present. Scales any source size to
     // our comp's (width, height) via swscale (already happens in
     // decode_rgba_frames). Frames are RGBA8.
-    let video_bg_frames = if let Some(bg_path) = scene.video_bg.as_ref() {
+    let (video_bg_frames, video_bg_native_fps) = if let Some(bg_path) = scene.video_bg.as_ref() {
         let resolved = root_dir.join(bg_path);
         // rsmpeg / libavformat wants an absolute path; canonicalize so we
         // don't depend on cwd matching root_dir.
         let absolute = std::fs::canonicalize(&resolved).unwrap_or(resolved.clone());
         match decode_rgba_frames(&absolute) {
-            Ok((vw, vh, frames)) => {
+            Ok((vw, vh, native_fps, frames)) => {
                 if vw != width || vh != height {
                     eprintln!(
                         "warning: video_bg {} is {}x{} but comp is {}x{} — using as-is",
                         absolute.display(), vw, vh, width, height
                     );
                 }
-                frames
+                (frames, native_fps)
             }
             Err(e) => {
                 eprintln!(
                     "warning: video_bg {} decode failed: {e}",
                     absolute.display()
                 );
-                Vec::new()
+                (Vec::new(), 30.0)
             }
         }
     } else {
-        Vec::new()
+        (Vec::new(), 30.0)
     };
 
     let mut motion = MotionScene::new();
@@ -446,17 +450,23 @@ fn build_scene_runtime(
             }
         }
     }
-    SceneRuntime { doc, motion, video_bg_frames }
+    SceneRuntime { doc, motion, video_bg_frames, video_bg_native_fps }
 }
 
-/// Sample the scene's video_bg at a given local-scene-frame, looping if the
-/// clip is shorter than the scene. Returns `None` when the scene has no
-/// video_bg.
-fn sample_video_bg(rt: &SceneRuntime, local_frame: u32) -> Option<&[u8]> {
+/// Sample the scene's video_bg at a given local-scene-frame, mapping
+/// time-correctly from the comp's fps to the clip's native fps. When the
+/// clip's duration is shorter than the scene, the *last clip frame is
+/// held* (no loop) — looping a stock or generated clip produces a
+/// jarring jump that's almost never what the author wanted. Returns
+/// `None` when the scene has no video_bg.
+fn sample_video_bg(rt: &SceneRuntime, local_frame: u32, comp_fps: u32) -> Option<&[u8]> {
     if rt.video_bg_frames.is_empty() {
         return None;
     }
-    let idx = (local_frame as usize) % rt.video_bg_frames.len();
+    let t_secs = local_frame as f32 / comp_fps.max(1) as f32;
+    let clip_idx = (t_secs * rt.video_bg_native_fps).floor() as usize;
+    let last = rt.video_bg_frames.len() - 1;
+    let idx = clip_idx.min(last);
     Some(&rt.video_bg_frames[idx])
 }
 
@@ -482,10 +492,11 @@ fn render_scene_frame(
     renderer: &mut Renderer,
     local_frame: u32,
     local_t_secs: f32,
+    comp_fps: u32,
 ) -> Vec<u8> {
     runtime.motion.tick(local_t_secs, runtime.doc.as_mut());
     runtime.doc.as_mut().resolve(0.0);
-    if let Some(bg) = sample_video_bg(runtime, local_frame) {
+    if let Some(bg) = sample_video_bg(runtime, local_frame, comp_fps) {
         let bg_owned = bg.to_vec();
         let fg = renderer.render_transparent(runtime.doc.as_mut());
         compose_over(&bg_owned, &fg)

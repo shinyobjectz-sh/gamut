@@ -108,7 +108,14 @@ pub struct DiffResult {
 /// Decode an MP4's video stream into a sequence of RGBA frames. Returns
 /// `(width, height, frames)` where `frames[i]` is the i-th frame's RGBA
 /// buffer `width*height*4` bytes long.
-pub fn decode_rgba_frames(path: &Path) -> Result<(u32, u32, Vec<Vec<u8>>), String> {
+/// Decode every video frame from `path` to RGBA8 at the source resolution.
+///
+/// Returns `(width, height, fps, frames)`. `fps` is the source's
+/// `avg_frame_rate` (or `r_frame_rate` when avg is missing), expressed
+/// as a `f32`. Callers that don't care about timing can ignore it; the
+/// offline renderer uses it to do time-based sampling so a 16fps Wan
+/// clip composes correctly under a 30fps composition.
+pub fn decode_rgba_frames(path: &Path) -> Result<(u32, u32, f32, Vec<Vec<u8>>), String> {
     let path_c =
         CString::new(path.to_string_lossy().into_owned()).map_err(|e| format!("path: {e}"))?;
     let mut input_ctx =
@@ -122,10 +129,24 @@ pub fn decode_rgba_frames(path: &Path) -> Result<(u32, u32, Vec<Vec<u8>>), Strin
         .ok_or_else(|| format!("no video stream in {}", path.display()))?;
     let video_stream_idx = video_stream_idx as i32;
 
-    let (codec_id, width, height) = {
+    let (codec_id, width, height, fps) = {
         let stream = &input_ctx.streams()[video_stream_idx as usize];
         let p = stream.codecpar();
-        (p.codec_id, p.width as u32, p.height as u32)
+        // Prefer `avg_frame_rate` (true average); fall back to
+        // `r_frame_rate` (declared) when avg is missing.
+        let avg = stream.avg_frame_rate;
+        let r = stream.r_frame_rate;
+        let pick = if avg.den != 0 && avg.num != 0 {
+            avg
+        } else {
+            r
+        };
+        let fps = if pick.den != 0 {
+            pick.num as f32 / pick.den as f32
+        } else {
+            30.0
+        };
+        (p.codec_id, p.width as u32, p.height as u32, fps)
     };
 
     let decoder =
@@ -191,7 +212,7 @@ pub fn decode_rgba_frames(path: &Path) -> Result<(u32, u32, Vec<Vec<u8>>), Strin
         }
     }
 
-    Ok((width, height, frames))
+    Ok((width, height, fps, frames))
 }
 
 fn to_rgba(sws: &mut SwsContext, yuv: &AVFrame, w: i32, h: i32) -> Result<Vec<u8>, String> {
@@ -219,8 +240,8 @@ fn to_rgba(sws: &mut SwsContext, yuv: &AVFrame, w: i32, h: i32) -> Result<Vec<u8
 /// with per-frame entries + aggregate stats. The shorter of the two videos
 /// is the comparison length; surplus frames in the longer one are ignored.
 pub fn diff_videos(a_path: &Path, b_path: &Path, opts: &DiffOptions) -> Result<DiffResult, String> {
-    let (wa, ha, a_frames) = decode_rgba_frames(a_path)?;
-    let (wb, hb, b_frames) = decode_rgba_frames(b_path)?;
+    let (wa, ha, _fps_a, a_frames) = decode_rgba_frames(a_path)?;
+    let (wb, hb, _fps_b, b_frames) = decode_rgba_frames(b_path)?;
     if (wa, ha) != (wb, hb) {
         return Err(format!(
             "dimensions differ: {}x{} vs {}x{}",
