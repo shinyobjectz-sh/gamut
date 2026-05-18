@@ -648,6 +648,40 @@ enum ImageOp {
         #[arg(long)]
         pretty: bool,
     },
+    /// Identity-similarity gate — verify that a generated still still
+    /// shows the same subject as the master reference. Runs after
+    /// every `scene-still` gen to catch drift (different car make,
+    /// different watch face). Score is cosine similarity in
+    /// embedding space; `--threshold` controls the pass/fail line.
+    #[command(name = "identity-check")]
+    IdentityCheck {
+        /// URL or local path to the master reference image.
+        #[arg(long)]
+        reference: String,
+        /// URL or local path to the candidate (generated) image.
+        #[arg(long)]
+        candidate: String,
+        /// Pass threshold in `[0.0, 1.0]`. Default 0.85 — tuned for
+        /// CLIP ViT-L/14 (products surviving the gen typically score
+        /// 0.85+; drift falls to 0.60-0.75).
+        #[arg(long, default_value_t = 0.85)]
+        threshold: f32,
+        /// Backend identifier. Currently `fal-clip-similarity`.
+        #[arg(long, default_value = "fal-clip-similarity")]
+        backend: String,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend permitted.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
     /// Pure-local composite: overlay an isolated foreground (with
     /// alpha) on a background image, producing an RGBA PNG. No backend
     /// call. Used as Step 3 of Path B: isolated subject + env plate
@@ -1108,11 +1142,13 @@ where
 
 fn run_image(op: ImageOp) -> ExitCode {
     use gamut::backends::fal::{
-        FalBirefnetAdapter, FalClient, FalEvfSamAdapter, FalSeedreamEditAdapter,
+        FalBirefnetAdapter, FalClient, FalClipSimilarityAdapter, FalEvfSamAdapter,
+        FalSeedreamEditAdapter,
     };
     use gamut::backends::image::{
-        compose, BgRemoveBackend, BgRemoveRequest, RefConditionedImgGenBackend,
-        RefConditionedImgRequest, SegmentByTextBackend, SegmentByTextRequest,
+        compose, BgRemoveBackend, BgRemoveRequest, IdentityCheckRequest,
+        IdentitySimilarityBackend, RefConditionedImgGenBackend, RefConditionedImgRequest,
+        SegmentByTextBackend, SegmentByTextRequest,
     };
     use gamut::backends::{BackendError, RunMode};
     use gamut::image_analysis;
@@ -1352,6 +1388,90 @@ fn run_image(op: ImageOp) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("image isolate: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        ImageOp::IdentityCheck {
+            reference,
+            candidate,
+            threshold,
+            backend,
+            dry_run,
+            max_cost,
+            cache,
+            pretty,
+        } => {
+            let reference = match image_arg_to_url(&reference) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("image identity-check (reference): {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let candidate = match image_arg_to_url(&candidate) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("image identity-check (candidate): {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let req = IdentityCheckRequest::new(reference, candidate);
+            let mode = if dry_run {
+                RunMode::DryRun
+            } else {
+                RunMode::Live { max_cost_usd: max_cost }
+            };
+            let outcome = match backend.as_str() {
+                "fal-clip-similarity" => {
+                    let client = if dry_run {
+                        FalClient::with_key("dry-run", &cache)
+                    } else {
+                        match FalClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend fal-clip-similarity: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = FalClipSimilarityAdapter::new(client);
+                    adapter.check(&req, threshold, mode)
+                }
+                other => {
+                    eprintln!("unknown --backend '{other}', want fal-clip-similarity");
+                    return ExitCode::from(3);
+                }
+            };
+            match outcome {
+                Ok(outcome) => {
+                    let payload = serde_json::json!({
+                        "mode": outcome.mode,
+                        "provider": outcome.provider,
+                        "request_hash": outcome.request_hash,
+                        "cached": outcome.cached,
+                        "cost_estimate_usd": outcome.cost_estimate_usd,
+                        "result": outcome.response,
+                    });
+                    let formatted = if pretty {
+                        serde_json::to_string_pretty(&payload)
+                    } else {
+                        serde_json::to_string(&payload)
+                    };
+                    println!(
+                        "{}",
+                        formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+                    );
+                    if outcome.mode == "live" && !outcome.response.passes_threshold {
+                        return ExitCode::from(1);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("image identity-check: {e}");
                     ExitCode::from(2)
                 }
             }
