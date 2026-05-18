@@ -33,6 +33,7 @@ use thiserror::Error;
 pub mod cache;
 pub mod elevenlabs;
 pub mod fal;
+pub mod http_client;
 pub mod image;
 pub mod music;
 pub mod pexels;
