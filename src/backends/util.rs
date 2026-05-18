@@ -1,7 +1,13 @@
 //! Backend-shared utilities — image format sniffing + minimal base64
-//! codec. Kept dep-free so the runtime stays small and these helpers can
-//! be reused by the CLI layer to normalize local file paths into
-//! `data:` URLs before adapters see them.
+//! codec, plus the ffmpeg-based last-frame extractor used by the
+//! inter-shot frame-chaining path (wb-6msu). Kept dep-free so the
+//! runtime stays small and these helpers can be reused by the CLI
+//! layer to normalize local file paths into `data:` URLs before
+//! adapters see them.
+
+use crate::backends::BackendError;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Sniff the image file extension from magic bytes. Falls back to png
 /// when unrecognized.
@@ -88,6 +94,64 @@ pub fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Extract the final frame of an MP4 as a PNG. Used by the
+/// frame-chaining executor: shot N's last frame becomes shot N+1's
+/// `start_image_url` so the cut between them looks continuous.
+///
+/// `-sseof -1` seeks to one second before EOF then walks forward
+/// (decoding the keyframe + GOP), which is fast and "close enough" —
+/// the visible end-frame is within ~1s of the absolute EOF. `-update 1`
+/// emits a single image; `-q:v 1` picks the highest-quality png.
+///
+/// Returns the on-disk PNG path on success.
+pub fn extract_last_frame(video_path: &Path) -> Result<PathBuf, BackendError> {
+    if !video_path.exists() {
+        return Err(BackendError::InvalidRequest(format!(
+            "extract_last_frame: video not found at {}",
+            video_path.display()
+        )));
+    }
+
+    let stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("frame");
+    let parent = video_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    let out_path = parent.join(format!("{stem}.last.png"));
+
+    let output = Command::new("ffmpeg")
+        .args(["-y", "-sseof", "-1", "-i"])
+        .arg(video_path)
+        .args(["-update", "1", "-q:v", "1", "-frames:v", "1"])
+        .arg(&out_path)
+        .output()
+        .map_err(|e| {
+            BackendError::Transport(format!(
+                "ffmpeg spawn failed (install with `brew install ffmpeg`): {e}"
+            ))
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(BackendError::Transport(format!(
+            "ffmpeg failed extracting last frame from {}: {}",
+            video_path.display(),
+            stderr.lines().rev().take(3).collect::<Vec<_>>().join(" | ")
+        )));
+    }
+
+    if !out_path.exists() {
+        return Err(BackendError::Transport(format!(
+            "ffmpeg reported success but {} doesn't exist",
+            out_path.display()
+        )));
+    }
+
+    Ok(out_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +197,14 @@ mod tests {
         assert_eq!(ext_to_mime("webp"), "image/webp");
         assert_eq!(ext_to_mime("gif"), "image/gif");
         assert_eq!(ext_to_mime("unknown"), "image/png");
+    }
+
+    #[test]
+    fn extract_last_frame_rejects_missing_file() {
+        let err = extract_last_frame(Path::new("/nonexistent/missing-xyz123.mp4")).unwrap_err();
+        match err {
+            BackendError::InvalidRequest(msg) => assert!(msg.contains("not found")),
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
     }
 }

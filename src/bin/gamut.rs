@@ -800,14 +800,38 @@ enum ShotOp {
         pretty: bool,
     },
     /// Image-to-video — animate a still via a motion prompt
-    /// (`Img2VidGen` cluster, Fal Wan-i2v primary).
+    /// (`Img2VidGen` cluster, Fal Wan-i2v primary). When `--last-frame`
+    /// is set, dual-keyframe-capable backends (Kling O1) anchor the
+    /// final frame too — the inter-shot frame-chaining lever (wb-6msu).
     #[command(name = "img2vid")]
     Img2Vid {
-        /// URL or local path to the source still.
+        /// URL or local path to the source still. Treated as the first
+        /// frame when `--last-frame` is also set. With `--first-frame`,
+        /// pass the prompt here positionally — the handler resolves
+        /// either invocation shape.
+        ///
+        /// Legacy:  `img2vid IMAGE PROMPT`
+        /// Chained: `img2vid PROMPT --first-frame X --last-frame Y`
+        #[arg(value_name = "IMAGE_OR_PROMPT")]
         image: String,
-        /// Motion prompt (what the still should *do*).
-        prompt: String,
-        /// Backend identifier. Currently `fal-wan-i2v`.
+        /// Motion prompt (what the still should *do*). Required in
+        /// legacy form; omit when using `--first-frame` (the first
+        /// positional then carries the prompt).
+        #[arg(value_name = "PROMPT")]
+        prompt: Option<String>,
+        /// Alias for the positional `IMAGE` argument — same semantics,
+        /// reads better when paired with `--last-frame`. When set, the
+        /// positional collapses onto PROMPT.
+        #[arg(long, value_name = "URL_OR_PATH")]
+        first_frame: Option<String>,
+        /// Last-frame keyframe for dual-keyframe i2v backends (Kling O1
+        /// `end_image_url`). Use with `fal-kling-o1` to chain shot N's
+        /// final frame into shot N+1's opening. Backends that don't
+        /// support it ignore the field.
+        #[arg(long, value_name = "URL_OR_PATH")]
+        last_frame: Option<String>,
+        /// Backend identifier. `fal-wan-i2v` (default, single-image) or
+        /// `fal-kling-o1` (dual-keyframe, frame-chaining).
         #[arg(long, default_value = "fal-wan-i2v")]
         backend: String,
         /// Desired clip duration in seconds (provider may clamp).
@@ -1939,7 +1963,9 @@ fn run_dialogue(op: DialogueOp) -> ExitCode {
 }
 
 fn run_shot(op: ShotOp) -> ExitCode {
-    use gamut::backends::fal::{FalClient, FalFluxSchnellAdapter, FalWanI2vAdapter, FalWanT2vAdapter};
+    use gamut::backends::fal::{
+        FalClient, FalFluxSchnellAdapter, FalKlingO1Adapter, FalWanI2vAdapter, FalWanT2vAdapter,
+    };
     use gamut::backends::image::{Txt2ImgBackend, Txt2ImgRequest};
     use gamut::backends::pexels::PexelsAdapter;
     use gamut::backends::pond5::Pond5Adapter;
@@ -2042,6 +2068,8 @@ fn run_shot(op: ShotOp) -> ExitCode {
         ShotOp::Img2Vid {
             image,
             prompt,
+            first_frame,
+            last_frame,
             backend,
             duration,
             aspect,
@@ -2054,16 +2082,48 @@ fn run_shot(op: ShotOp) -> ExitCode {
             pretty,
         } => {
             use gamut::backends::video::{Img2VidGenBackend, Img2VidRequest};
-            let image = match image_arg_to_url(&image) {
+            // Two invocation shapes share the positionals:
+            //   legacy:  `img2vid IMAGE PROMPT`              (--first-frame absent)
+            //   chained: `img2vid PROMPT --first-frame URL`  (first positional is prompt)
+            let (image_arg, prompt) = match first_frame {
+                Some(ff) => (ff, image),
+                None => match prompt {
+                    Some(p) => (image, p),
+                    None => {
+                        eprintln!(
+                            "shot img2vid: missing PROMPT — pass `IMAGE PROMPT` positionally or `PROMPT --first-frame URL`"
+                        );
+                        return ExitCode::from(2);
+                    }
+                },
+            };
+            let image = match image_arg_to_url(&image_arg) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("shot img2vid: {e}");
                     return ExitCode::from(2);
                 }
             };
+            let last_frame_url = match last_frame.as_ref() {
+                Some(arg) => match image_arg_to_url(arg) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        eprintln!("shot img2vid --last-frame: {e}");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => None,
+            };
+            if last_frame_url.is_some() && backend != "fal-kling-o1" {
+                eprintln!(
+                    "shot img2vid: --last-frame requires --backend fal-kling-o1 (got '{backend}')"
+                );
+                return ExitCode::from(2);
+            }
             let req = Img2VidRequest {
                 image,
                 prompt,
+                last_frame_url,
                 negative_prompt: negative,
                 duration_secs: duration,
                 aspect_ratio: aspect,
@@ -2093,8 +2153,28 @@ fn run_shot(op: ShotOp) -> ExitCode {
                     let adapter = FalWanI2vAdapter::new(client);
                     adapter.generate(&req, mode)
                 }
+                "fal-kling-o1" => {
+                    let client = if dry_run {
+                        FalClient::with_key("dry-run", &cache)
+                    } else {
+                        match FalClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend fal-kling-o1: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = FalKlingO1Adapter::new(client);
+                    adapter.generate(&req, mode)
+                }
                 other => {
-                    eprintln!("unknown --backend '{other}', want fal-wan-i2v");
+                    eprintln!(
+                        "unknown --backend '{other}', want fal-wan-i2v or fal-kling-o1"
+                    );
                     return ExitCode::from(3);
                 }
             };

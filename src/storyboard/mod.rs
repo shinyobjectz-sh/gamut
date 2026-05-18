@@ -134,6 +134,16 @@ pub struct Shot {
     /// after render. The CLI translates these into `gamut query` calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expected_checks: Vec<ExpectedCheck>,
+    /// Predecessor shot id for **inter-shot frame chaining** (wb-6msu).
+    /// When set, the executor extracts the prev shot's last frame and
+    /// feeds it as `start_image_url` to this shot's i2v call (default
+    /// chain-from-end semantics). Spans the cut between shots so the
+    /// transition stops looking like a fresh universe.
+    ///
+    /// Only meaningful for `Generation::Img2Vid` shots on backends that
+    /// support image-conditioned generation (Kling O1, future Veo 3.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_shot_id: Option<String>,
 }
 
 /// Shot-type vocabulary. Matches industry convention.
@@ -393,6 +403,7 @@ mod tests {
                     },
                     ExpectedCheck::OnAllowedSide,
                 ],
+                prev_shot_id: None,
             }],
         };
 
@@ -401,6 +412,49 @@ mod tests {
         assert_eq!(back.shots.len(), 1);
         assert_eq!(back.shots[0].shot_type, ShotType::Ws);
         assert_eq!(back.shots[0].expected_checks.len(), 2);
+    }
+
+    #[test]
+    fn prev_shot_id_round_trips() {
+        let body = r#"{
+            "id": "shot-0-1",
+            "shot_index": 1,
+            "scene_index": 0,
+            "screenplay_element_index": 2,
+            "start_secs": 3.0,
+            "duration_secs": 3.0,
+            "shot_type": "ms",
+            "camera_movement": "static",
+            "camera_side": "right",
+            "subject": "BOB",
+            "generation": {"kind": "img2_vid", "still": "b.png", "motion_prompt": "push in", "backend": "fal-kling-o1"},
+            "prev_shot_id": "shot-0-0"
+        }"#;
+        let shot: Shot = serde_json::from_str(body).unwrap();
+        assert_eq!(shot.prev_shot_id.as_deref(), Some("shot-0-0"));
+        let json = serde_json::to_string(&shot).unwrap();
+        assert!(json.contains("\"prev_shot_id\":\"shot-0-0\""));
+    }
+
+    #[test]
+    fn prev_shot_id_omitted_when_none() {
+        let body = r#"{
+            "id": "shot-0-0",
+            "shot_index": 0,
+            "scene_index": 0,
+            "screenplay_element_index": 0,
+            "start_secs": 0.0,
+            "duration_secs": 3.0,
+            "shot_type": "ws",
+            "camera_movement": "static",
+            "camera_side": "center",
+            "subject": "ALICE",
+            "generation": {"kind": "native", "html": "scene.html"}
+        }"#;
+        let shot: Shot = serde_json::from_str(body).unwrap();
+        assert!(shot.prev_shot_id.is_none());
+        let json = serde_json::to_string(&shot).unwrap();
+        assert!(!json.contains("prev_shot_id"));
     }
 
     #[test]

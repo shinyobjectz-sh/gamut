@@ -163,6 +163,7 @@ pub fn plan_from_screenplay_with_onsets(
                     // leave checks empty and patch them in at scene close
                     // when an action_line gets attached.
                     expected_checks: vec![],
+                    prev_shot_id: None,
                 };
                 t += duration;
                 shots.push(shot);
@@ -204,6 +205,7 @@ pub fn plan_from_screenplay_with_onsets(
                         motion_vector_entry: None,
                         audio_ref: None,
                         expected_checks: vec![],
+                        prev_shot_id: None,
                     };
                     t += duration;
                     shots.push(shot);
@@ -278,6 +280,7 @@ pub fn plan_from_screenplay_with_onsets(
                     expected_checks: vec![ExpectedCheck::SubjectVisible {
                         selector: format!("#{}", character.to_ascii_lowercase()),
                     }],
+                    prev_shot_id: None,
                 };
                 t += duration;
                 shots.push(shot);

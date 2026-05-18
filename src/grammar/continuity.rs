@@ -313,6 +313,7 @@ mod tests {
             motion_vector_entry: None,
             audio_ref: None,
             expected_checks: vec![],
+            prev_shot_id: None,
         }
     }
 

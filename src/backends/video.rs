@@ -86,16 +86,26 @@ pub struct VideoResult {
 }
 
 /// One image-to-video request — animates a still via a text motion
-/// prompt.
+/// prompt. Optional `last_frame_url` triggers dual-keyframe mode on
+/// supporting backends (Kling O1, Veo 3.1) — used by the storyboard
+/// frame-chaining path so the last frame of shot N becomes the first
+/// frame of shot N+1.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Img2VidRequest {
     /// Motion prompt — describes what the still should *do* (push in,
     /// dolly left, particles fall, etc.).
     pub prompt: String,
-    /// Path or URL to the source still. Adapters that need to upload
-    /// will hash and forward the bytes; URL-accepting providers pass
-    /// it through directly.
+    /// Path or URL to the source still. This is the **first** frame
+    /// when dual-keyframe is in play. Adapters that need to upload will
+    /// hash and forward the bytes; URL-accepting providers pass it
+    /// through directly.
     pub image: String,
+    /// Optional URL/data-URI of the **last** frame for backends that
+    /// support dual-keyframe i2v (Kling O1 `end_image_url`,
+    /// hypothetical Veo 3.1 `last_frame_url`). Backends that don't
+    /// support it ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_frame_url: Option<String>,
     /// Optional negative prompt (motion to avoid).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_prompt: Option<String>,
@@ -117,11 +127,18 @@ impl Img2VidRequest {
         Self {
             image: image.into(),
             prompt: prompt.into(),
+            last_frame_url: None,
             negative_prompt: None,
             duration_secs: default_duration(),
             aspect_ratio: default_aspect(),
             seed: None,
         }
+    }
+
+    /// Builder-style — set the chain-to last frame.
+    pub fn with_last_frame(mut self, url: impl Into<String>) -> Self {
+        self.last_frame_url = Some(url.into());
+        self
     }
 }
 
@@ -183,5 +200,30 @@ mod tests {
         assert_eq!(req.duration_secs, 5.0);
         assert_eq!(req.aspect_ratio, "16:9");
         assert!(req.negative_prompt.is_none());
+    }
+
+    #[test]
+    fn img2vid_last_frame_round_trips() {
+        let req = Img2VidRequest::new("https://x/a.png", "push in")
+            .with_last_frame("https://x/b.png");
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("last_frame_url"));
+        let back: Img2VidRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.last_frame_url.as_deref(), Some("https://x/b.png"));
+    }
+
+    #[test]
+    fn img2vid_last_frame_omitted_when_none() {
+        let req = Img2VidRequest::new("https://x/a.png", "push in");
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(!json.contains("last_frame_url"));
+    }
+
+    #[test]
+    fn img2vid_missing_last_frame_field_deserializes() {
+        let body = r#"{"prompt":"p","image":"https://x/a.png"}"#;
+        let req: Img2VidRequest = serde_json::from_str(body).unwrap();
+        assert!(req.last_frame_url.is_none());
+        assert_eq!(req.duration_secs, 5.0);
     }
 }
