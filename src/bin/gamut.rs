@@ -618,12 +618,29 @@ enum ImageOp {
         #[arg(long)]
         pretty: bool,
     },
-    /// OCR the source image to detect baked-in text. Currently a stub
-    /// — `fal-ai/got-ocr` is the only viable provider and needs the
-    /// queue API; see `image_analysis::ocr` for the wiring plan.
+    /// OCR the source image to detect baked-in text. Routes to a
+    /// hosted provider (`roboflow-doctr`, default when `ROBOFLOW_API_KEY`
+    /// is set) or the local stub (`rapidocr-local`, returns
+    /// `Unimplemented` until a local ONNX OCR is wired).
     Ocr {
-        /// Path to the source PNG/JPG.
-        image: PathBuf,
+        /// URL or local path to the source PNG/JPG. Local paths are
+        /// converted to `data:` URLs for the hosted backend; the local
+        /// adapter accepts a path directly.
+        image: String,
+        /// Backend identifier. `roboflow-doctr` hits Roboflow's hosted
+        /// doctr/ocr endpoint; `rapidocr-local` is a stub for an
+        /// in-process ONNX OCR (not yet wired).
+        #[arg(long)]
+        backend: Option<String>,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend permitted on a live call.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
         /// Pretty-print the emitted JSON.
         #[arg(long)]
         pretty: bool,
@@ -1289,7 +1306,14 @@ fn run_image(op: ImageOp) -> ExitCode {
             top_n,
             pretty,
         } => emit_analysis(pretty, || image_analysis::saliency::analyze(&image, rows, cols, top_n)),
-        ImageOp::Ocr { image, pretty } => emit_analysis(pretty, || image_analysis::ocr::analyze(&image)),
+        ImageOp::Ocr {
+            image,
+            backend,
+            dry_run,
+            max_cost,
+            cache,
+            pretty,
+        } => run_image_ocr(image, backend, dry_run, max_cost, cache, pretty),
         ImageOp::Contrast {
             image,
             region,
@@ -1668,6 +1692,97 @@ fn run_image(op: ImageOp) -> ExitCode {
                     ExitCode::from(2)
                 }
             }
+        }
+    }
+}
+
+fn run_image_ocr(
+    image: String,
+    backend: Option<String>,
+    dry_run: bool,
+    max_cost: f32,
+    cache: PathBuf,
+    pretty: bool,
+) -> ExitCode {
+    use gamut::backends::fal::RoboflowClient;
+    use gamut::backends::image::{OcrBackend, OcrRequest};
+    use gamut::backends::roboflow::RoboflowDoctrOcrAdapter;
+    use gamut::backends::{BackendError, RunMode};
+    use gamut::image_analysis;
+
+    let backend = backend.unwrap_or_else(|| {
+        if std::env::var("ROBOFLOW_API_KEY")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+        {
+            "roboflow-doctr".to_string()
+        } else {
+            "rapidocr-local".to_string()
+        }
+    });
+
+    match backend.as_str() {
+        "rapidocr-local" => {
+            let path = std::path::PathBuf::from(&image);
+            emit_analysis(pretty, || image_analysis::ocr::analyze(&path))
+        }
+        "roboflow-doctr" => {
+            let image_url = match image_arg_to_url(&image) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("image ocr: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let req = OcrRequest::new(image_url);
+            let mode = if dry_run {
+                RunMode::DryRun
+            } else {
+                RunMode::Live { max_cost_usd: max_cost }
+            };
+            let client = if dry_run {
+                RoboflowClient::with_key("dry-run", &cache)
+            } else {
+                match RoboflowClient::from_env(&cache) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("backend roboflow-doctr: {e}");
+                        if let BackendError::MissingCredential(name) = &e {
+                            eprintln!("set {name} or pass --dry-run to preview.");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            };
+            let adapter = RoboflowDoctrOcrAdapter::new(client);
+            match adapter.recognize(&req, mode) {
+                Ok(outcome) => {
+                    let payload = serde_json::json!({
+                        "mode": outcome.mode,
+                        "provider": outcome.provider,
+                        "request_hash": outcome.request_hash,
+                        "cached": outcome.cached,
+                        "cost_estimate_usd": outcome.cost_estimate_usd,
+                        "result": outcome.response,
+                    });
+                    let formatted = if pretty {
+                        serde_json::to_string_pretty(&payload)
+                    } else {
+                        serde_json::to_string(&payload)
+                    };
+                    println!("{}", formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#)));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("image ocr: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown --backend '{other}', want roboflow-doctr or rapidocr-local");
+            ExitCode::from(3)
         }
     }
 }
