@@ -230,6 +230,14 @@ enum Cmd {
         #[command(subcommand)]
         op: MusicOp,
     },
+    /// Ad-creative brief tools — parse and validate the 9-line brief
+    /// (PRODUCT / AUDIENCE / INSIGHT / PROMISE / PROOF / TONE / MUSIC /
+    /// CALL / RUNTIME) the gamut-director skill emits before screenplay
+    /// generation.
+    Brief {
+        #[command(subcommand)]
+        op: BriefOp,
+    },
 }
 
 #[derive(Subcommand)]
@@ -480,6 +488,23 @@ enum MusicOp {
         out: Option<PathBuf>,
         /// Pretty-print the emitted JSON.
         #[arg(long)]
+        pretty: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BriefOp {
+    /// Parse a 9-line ad creative brief and report missing slots, parse
+    /// errors, and lightweight content warnings. Pure parsing — no LLM
+    /// calls, no network.
+    Check {
+        /// Path to the brief markdown file.
+        path: PathBuf,
+        /// Emit the parsed brief as JSON to stdout (after the OK line).
+        #[arg(long)]
+        json: bool,
+        /// Pretty-print the JSON output.
+        #[arg(long, requires = "json")]
         pretty: bool,
     },
 }
@@ -1355,6 +1380,48 @@ fn main() -> ExitCode {
         Cmd::Dialogue { op } => run_dialogue(op),
         Cmd::Image { op } => run_image(op),
         Cmd::Music { op } => run_music(op),
+        Cmd::Brief { op } => run_brief(op),
+    }
+}
+
+fn run_brief(op: BriefOp) -> ExitCode {
+    use gamut::director::brief::AdBrief;
+    match op {
+        BriefOp::Check { path, json, pretty } => {
+            let src = match std::fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: read {}: {e}", path.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let brief = match AdBrief::from_markdown(&src) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let warnings = brief.warnings();
+            if warnings.is_empty() {
+                println!("OK");
+            } else {
+                println!("OK with {} warning(s):", warnings.len());
+                for w in &warnings {
+                    println!("  {}: {}", w.slot, w.message);
+                }
+            }
+            if json {
+                let v = brief.to_json();
+                let s = if pretty {
+                    serde_json::to_string_pretty(&v).unwrap()
+                } else {
+                    serde_json::to_string(&v).unwrap()
+                };
+                println!("{s}");
+            }
+            ExitCode::SUCCESS
+        }
     }
 }
 

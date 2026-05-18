@@ -31,6 +31,7 @@
 pub mod aspect;
 pub mod audio;
 pub mod backends;
+pub mod director;
 pub mod grammar;
 pub mod image_analysis;
 pub mod motion;
