@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod cache;
+pub mod captions;
 pub mod elevenlabs;
 pub mod fal;
 pub mod http_client;
@@ -44,6 +45,9 @@ pub mod tts;
 pub mod util;
 pub mod video;
 
+pub use captions::{
+    CaptionsBackend, CaptionsRequest, CaptionsResult, OverlayConfig, OverlayStyle, WordTimestamp,
+};
 pub use stock::{
     Orientation, StockItem, StockSearchBackend, StockSearchRequest, StockSearchResult,
 };

@@ -48,6 +48,7 @@ pub mod supir;
 pub mod vision_verify;
 pub mod wan_i2v;
 pub mod wan_t2v;
+pub mod whisper_words;
 
 pub use birefnet::FalBirefnetAdapter;
 pub use clip_similarity::FalClipSimilarityAdapter;
@@ -65,6 +66,7 @@ pub use supir::FalSupirAdapter;
 pub use vision_verify::FalVisionVerifyAdapter;
 pub use wan_i2v::FalWanI2vAdapter;
 pub use wan_t2v::FalWanT2vAdapter;
+pub use whisper_words::FalWhisperWordsAdapter;
 
 /// Env var the API key is read from. Re-exported for legacy callers;
 /// the canonical constant now lives on [`http_client`].
@@ -115,6 +117,22 @@ impl FalClient {
     /// Fetch a binary asset from a URL Fal returned in its response.
     pub(crate) fn fetch_asset(&self, url: &str) -> Result<Vec<u8>, BackendError> {
         self.0.fetch_asset(url)
+    }
+
+    /// Upload local bytes to fal-storage (the CDN that hosts user
+    /// inputs for endpoints that don't accept `data:` URLs). Returns
+    /// the public `file_url` you pass to the model.
+    ///
+    /// Used by the Whisper-words adapter — Whisper rejects `data:`
+    /// audio URLs with `422 Unsupported data URL`, so we initiate an
+    /// upload, PUT the bytes, and pass the returned URL.
+    pub(crate) fn upload_bytes(
+        &self,
+        bytes: &[u8],
+        content_type: &str,
+        file_name: &str,
+    ) -> Result<String, BackendError> {
+        self.0.fal_upload_bytes(bytes, content_type, file_name)
     }
 }
 

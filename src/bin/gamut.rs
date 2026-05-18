@@ -218,6 +218,12 @@ enum Cmd {
         #[command(subcommand)]
         op: DialogueOp,
     },
+    /// Word-level caption tools — alignment + HTML overlay generator
+    /// for CapCut / Hormozi / minimal styles (wb-suvz).
+    Captions {
+        #[command(subcommand)]
+        op: CaptionsOp,
+    },
     /// Image processing — background removal, conditioning prep.
     Image {
         #[command(subcommand)]
@@ -578,6 +584,50 @@ enum BriefOp {
 
 #[derive(Subcommand)]
 enum DialogueOp {
+    /// Word-level caption alignment — run a VO audio file through an
+    /// ASR backend (Fal Whisper with `chunk_level: "word"`) or the
+    /// synthetic equal-pacing fallback. Emits a `WordTimestamp[]`
+    /// JSON the `gamut captions overlay` verb consumes.
+    Captions {
+        /// Path or URL of the VO audio file. Local files are encoded
+        /// as a `data:` URI; HTTPS URLs and existing `data:` URIs pass
+        /// through.
+        #[arg(long)]
+        audio: String,
+        /// The spoken line — used by the synthetic fallback (word
+        /// split) and kept in the manifest for the ASR backend. Pass
+        /// `""` to let the ASR transcribe-only path drive the output.
+        #[arg(long, default_value = "")]
+        text: String,
+        /// Backend: `fal-whisper-words` (default) or `synthetic`.
+        #[arg(long, default_value = "fal-whisper-words")]
+        backend: String,
+        /// Total VO duration in milliseconds — required for the
+        /// synthetic fallback; ignored by `fal-whisper-words`.
+        #[arg(long, default_value_t = 0)]
+        duration_ms: u32,
+        /// Optional style tag stored in the JSON so the overlay verb
+        /// can default to the same style. One of
+        /// `hormozi|capcut|minimal`.
+        #[arg(long)]
+        style: Option<String>,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend permitted for this call.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Optional output JSON path. Without `-o` the JSON prints to
+        /// stdout.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
     /// Text-to-speech across the `VoiceIdTts` cluster (ElevenLabs
     /// primary). Caches the result by request hash; identical requests
     /// return the cached MP3 with no re-billing.
@@ -619,6 +669,37 @@ enum DialogueOp {
         /// Pretty-print the emitted JSON.
         #[arg(long)]
         pretty: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CaptionsOp {
+    /// Render a CapCut / Hormozi / minimal-style HTML overlay from a
+    /// `captions.json` produced by `gamut dialogue captions`. The
+    /// output HTML is self-contained — drop it into the
+    /// workbook-video scene-overlay flow as-is.
+    Overlay {
+        /// Path to the captions JSON. Reads the schema emitted by
+        /// `gamut dialogue captions` (the `result` block).
+        #[arg(long)]
+        r#in: PathBuf,
+        /// Style preset. `hormozi` | `capcut` | `minimal`. When the
+        /// captions JSON carries a `style` hint, this flag overrides it.
+        #[arg(long, default_value = "hormozi")]
+        style: String,
+        /// Total animation duration in milliseconds. `0` uses the last
+        /// word's `end_ms`.
+        #[arg(long, default_value_t = 0)]
+        duration: u32,
+        /// Output canvas width in CSS pixels.
+        #[arg(long, default_value_t = 1080)]
+        width: u32,
+        /// Output canvas height in CSS pixels.
+        #[arg(long, default_value_t = 1920)]
+        height: u32,
+        /// Output HTML path.
+        #[arg(short, long)]
+        out: PathBuf,
     },
 }
 
@@ -1501,6 +1582,7 @@ fn main() -> ExitCode {
         Cmd::Transitions { op } => run_transitions(op),
         Cmd::Shot { op } => run_shot(op),
         Cmd::Dialogue { op } => run_dialogue(op),
+        Cmd::Captions { op } => run_captions(op),
         Cmd::Image { op } => run_image(op),
         Cmd::Music { op } => run_music(op),
         Cmd::Brief { op } => run_brief(op),
@@ -2713,6 +2795,200 @@ fn run_dialogue(op: DialogueOp) -> ExitCode {
                     ExitCode::from(2)
                 }
             }
+        }
+        DialogueOp::Captions {
+            audio,
+            text,
+            backend,
+            duration_ms,
+            style,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        } => run_dialogue_captions(
+            audio,
+            text,
+            backend,
+            duration_ms,
+            style,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dialogue_captions(
+    audio: String,
+    text: String,
+    backend: String,
+    duration_ms: u32,
+    style: Option<String>,
+    dry_run: bool,
+    max_cost: f32,
+    cache: PathBuf,
+    out: Option<PathBuf>,
+    pretty: bool,
+) -> ExitCode {
+    use gamut::backends::captions::{
+        CaptionsBackend, CaptionsRequest, SyntheticEqualPacingAdapter,
+    };
+    use gamut::backends::fal::{FalClient, FalWhisperWordsAdapter};
+    use gamut::backends::{BackendError, RunMode};
+
+    let mut req = CaptionsRequest::new(audio, text);
+    req.duration_ms = duration_ms;
+
+    let mode = if dry_run {
+        RunMode::DryRun
+    } else {
+        RunMode::Live {
+            max_cost_usd: max_cost,
+        }
+    };
+
+    let outcome = match backend.as_str() {
+        "fal-whisper-words" => {
+            let client = if dry_run {
+                FalClient::with_key("dry-run", &cache)
+            } else {
+                match FalClient::from_env(&cache) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("backend fal-whisper-words: {e}");
+                        if let BackendError::MissingCredential(name) = &e {
+                            eprintln!("set {name} or pass --dry-run to preview.");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            };
+            let adapter = FalWhisperWordsAdapter::new(client);
+            adapter.captions(&req, mode)
+        }
+        "synthetic" => SyntheticEqualPacingAdapter::new().captions(&req, mode),
+        other => {
+            eprintln!("unknown --backend '{other}', want fal-whisper-words|synthetic");
+            return ExitCode::from(3);
+        }
+    };
+
+    match outcome {
+        Ok(outcome) => {
+            let payload = serde_json::json!({
+                "mode": outcome.mode,
+                "provider": outcome.provider,
+                "request_hash": outcome.request_hash,
+                "cached": outcome.cached,
+                "cost_estimate_usd": outcome.cost_estimate_usd,
+                "style": style,
+                "result": outcome.response,
+            });
+            let formatted = if pretty {
+                serde_json::to_string_pretty(&payload)
+            } else {
+                serde_json::to_string(&payload)
+            };
+            let text = formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#));
+            if let Some(path) = out.as_ref() {
+                if let Err(e) = std::fs::write(path, &text) {
+                    eprintln!("write {}: {e}", path.display());
+                    return ExitCode::from(2);
+                }
+            } else {
+                println!("{text}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("dialogue captions: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_captions(op: CaptionsOp) -> ExitCode {
+    use gamut::backends::captions::{render_overlay_html, CaptionsResult, OverlayConfig, OverlayStyle};
+    match op {
+        CaptionsOp::Overlay {
+            r#in,
+            style,
+            duration,
+            width,
+            height,
+            out,
+        } => {
+            let raw = match std::fs::read_to_string(&r#in) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("read {}: {e}", r#in.display());
+                    return ExitCode::from(2);
+                }
+            };
+            // Two shapes accepted: a bare CaptionsResult, OR the
+            // wrapped payload `gamut dialogue captions` emits
+            // (`{result: {...}, style: "..."}`).
+            let value: serde_json::Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("parse captions JSON: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let (result_val, embedded_style) = if value.get("result").is_some() {
+                (
+                    value.get("result").cloned().unwrap_or(serde_json::Value::Null),
+                    value
+                        .get("style")
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string()),
+                )
+            } else {
+                (value, None)
+            };
+            let result: CaptionsResult = match serde_json::from_value(result_val) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("decode CaptionsResult: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            // CLI --style overrides the embedded style only when caller
+            // didn't pass the default; here we trust the CLI flag.
+            let style_str = if style == "hormozi" {
+                embedded_style.unwrap_or(style)
+            } else {
+                style
+            };
+            let parsed_style = match OverlayStyle::from_str(&style_str) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(3);
+                }
+            };
+            let cfg = OverlayConfig {
+                style: parsed_style,
+                duration_ms: duration,
+                width_px: width,
+                height_px: height,
+            };
+            let html = render_overlay_html(&result, &cfg);
+            if let Err(e) = std::fs::write(&out, html) {
+                eprintln!("write {}: {e}", out.display());
+                return ExitCode::from(2);
+            }
+            println!(
+                "{{\"out\":\"{}\",\"style\":\"{}\"}}",
+                out.display(),
+                parsed_style.as_str()
+            );
+            ExitCode::SUCCESS
         }
     }
 }

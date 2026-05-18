@@ -149,6 +149,68 @@ impl HttpBackendClient {
         }
     }
 
+    /// Upload bytes to fal-storage. Two-step: POST to
+    /// `rest.alpha.fal.ai/storage/upload/initiate` for a signed PUT
+    /// URL, then PUT the body. Returns the public `file_url`.
+    ///
+    /// Only valid on Fal-authenticated clients — other auth schemes
+    /// fall through to `MissingCredential` semantics since the storage
+    /// endpoint speaks Fal's `Key …` auth.
+    pub(crate) fn fal_upload_bytes(
+        &self,
+        bytes: &[u8],
+        content_type: &str,
+        file_name: &str,
+    ) -> Result<String, BackendError> {
+        #[derive(serde::Serialize)]
+        struct InitiateBody<'a> {
+            content_type: &'a str,
+            file_name: &'a str,
+        }
+        #[derive(serde::Deserialize)]
+        struct InitiateResp {
+            file_url: String,
+            upload_url: String,
+        }
+        let initiate = ureq::post(
+            "https://rest.alpha.fal.ai/storage/upload/initiate?storage_type=fal-cdn-v3",
+        )
+        .set("Accept", "application/json")
+        .set("Content-Type", "application/json");
+        let initiate = apply_auth_headers(initiate, &self.auth);
+        let body = serde_json::to_string(&InitiateBody { content_type, file_name })
+            .map_err(|e| BackendError::InvalidRequest(format!("serialize initiate: {e}")))?;
+        let resp: InitiateResp = match initiate.send_string(&body) {
+            Ok(r) => {
+                let raw = r
+                    .into_string()
+                    .map_err(|e| BackendError::Transport(e.to_string()))?;
+                serde_json::from_str(&raw)
+                    .map_err(|e| BackendError::Decode(format!("storage initiate: {e}")))?
+            }
+            Err(ureq::Error::Status(status, response)) => {
+                let raw = response.into_string().unwrap_or_default();
+                return Err(BackendError::HttpStatus {
+                    status,
+                    body: truncate_body(&raw),
+                });
+            }
+            Err(e) => return Err(BackendError::Transport(e.to_string())),
+        };
+        let put = ureq::put(&resp.upload_url).set("Content-Type", content_type);
+        match put.send_bytes(bytes) {
+            Ok(_) => Ok(resp.file_url),
+            Err(ureq::Error::Status(status, response)) => {
+                let raw = response.into_string().unwrap_or_default();
+                Err(BackendError::HttpStatus {
+                    status,
+                    body: truncate_body(&raw),
+                })
+            }
+            Err(e) => Err(BackendError::Transport(e.to_string())),
+        }
+    }
+
     /// Fetch a binary asset from a URL the backend returned (typically a
     /// signed, short-lived link to a generated artifact). No auth
     /// header is applied — the URL itself is the credential.
