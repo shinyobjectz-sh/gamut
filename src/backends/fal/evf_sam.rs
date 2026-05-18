@@ -115,18 +115,32 @@ impl SegmentByTextBackend for FalEvfSamAdapter {
         let mask_path = cache.write_asset(PROVIDER, &request_hash, "mask.png", &mask_bytes)?;
 
         // Fetch the source if it's a URL; if a local path, use directly.
+        // For URLs, sniff the content from the bytes (the URL extension
+        // is unreliable — some CDNs serve JPEG behind .png URLs) and
+        // write with the correct file extension so `apply_mask`'s
+        // `image::open` can decode it.
         let source_path = if request.image.starts_with("http") {
             let src_bytes = self.client.fetch_asset(&request.image)?;
-            cache.write_asset(PROVIDER, &request_hash, "src.png", &src_bytes)?
+            let ext = sniff_image_ext(&src_bytes);
+            let name = format!("src.{ext}");
+            cache.write_asset(PROVIDER, &request_hash, &name, &src_bytes)?
         } else if request.image.starts_with("data:") {
-            // For data: URLs the agent has already supplied the bytes
-            // inline — apply_mask against the bytes-derived asset is
-            // surprising; instead, write the original via a side
-            // channel. The caller should pass an http URL or local
-            // path. For now, error.
-            return Err(BackendError::InvalidRequest(
-                "data: URLs aren't supported as the source for SegmentByText; pass a file path or http URL".into(),
-            ));
+            // data:image/png;base64,<bytes> — decode + write to cache.
+            let comma = request.image.find(',').ok_or_else(|| {
+                BackendError::InvalidRequest("data: URL missing comma separator".into())
+            })?;
+            let header = &request.image[..comma];
+            let payload = &request.image[comma + 1..];
+            let decoded = base64_decode(payload)
+                .map_err(|e| BackendError::InvalidRequest(format!("data: URL base64: {e}")))?;
+            let ext = if header.contains("jpeg") || header.contains("jpg") {
+                "jpg"
+            } else if header.contains("webp") {
+                "webp"
+            } else {
+                "png"
+            };
+            cache.write_asset(PROVIDER, &request_hash, &format!("src.{ext}"), &decoded)?
         } else {
             std::path::PathBuf::from(&request.image)
         };
@@ -171,6 +185,49 @@ impl SegmentByTextBackend for FalEvfSamAdapter {
             mode: mode_label(mode),
         })
     }
+}
+
+/// Sniff the image file extension from magic bytes. Falls back to png
+/// when unrecognized — apply_mask can usually re-decode common formats.
+fn sniff_image_ext(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 3 && &bytes[..3] == b"\xff\xd8\xff" {
+        "jpg"
+    } else if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        "png"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        "gif"
+    } else {
+        "png"
+    }
+}
+
+/// Minimal base64 decoder (no external dep). Handles the standard
+/// alphabet with optional `=` padding.
+fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits = 0u8;
+    for c in s.bytes() {
+        let v: u8 = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            other => return Err(format!("invalid base64 char {:#02x}", other)),
+        };
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Serialize)]
