@@ -9,10 +9,12 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod edl;
 pub mod propose;
 pub mod validate;
 pub mod render_curve;
 
+pub use edl::{detect_onsets_ms, onsets_to_edl, parse_edl_record_ins_ms};
 pub use propose::propose_from_screenplay;
 pub use validate::{validate_against_bpm, ValidationReport, ValidationFinding};
 pub use render_curve::render_curve_svg;

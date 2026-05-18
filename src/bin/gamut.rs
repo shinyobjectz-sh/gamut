@@ -17,7 +17,7 @@ use gamut::query::{
 use gamut::render_offline::{render_composition, Composition};
 use gamut::verify::{verify, Level};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -339,6 +339,31 @@ enum VelocityOp {
         /// Pretty-print the emitted JSON.
         #[arg(long)]
         pretty: bool,
+        /// Frame rate for the sibling `cuts.edl` emitted alongside the
+        /// validation report. Default 30.
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Suppress the sibling `cuts.edl` emission. Default is to
+        /// write `<against>.cuts.edl` next to the audio file.
+        #[arg(long)]
+        no_emit_edl: bool,
+    },
+    /// Detect musical onsets in an audio file and emit them as cut
+    /// markers in an EDL (Final Cut Pro 7 / Resolve compatible).
+    OnsetsToEdl {
+        /// Path to the music file.
+        #[arg(long, value_name = "AUDIO")]
+        music: PathBuf,
+        /// Frame rate for the timecode column. Default 30.
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Output format. Only `edl` is implemented today; `fcpxml`
+        /// and `premiere-marker-csv` are reserved for follow-ups.
+        #[arg(long, default_value = "edl")]
+        format: String,
+        /// Output path. Without it, the EDL goes to stdout.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
     },
     /// Render the velocity profile as standalone SVG.
     RenderCurve {
@@ -4890,7 +4915,10 @@ fn parse_resolution(s: &str) -> Option<[u32; 2]> {
 }
 
 fn run_velocity(op: VelocityOp) -> ExitCode {
-    use gamut::velocity::{propose_from_screenplay, render_curve_svg, validate_against_bpm};
+    use gamut::velocity::{
+        detect_onsets_ms, onsets_to_edl, propose_from_screenplay, render_curve_svg,
+        validate_against_bpm,
+    };
     match op {
         VelocityOp::Propose { screenplay, out, pretty } => {
             let src = match std::fs::read_to_string(&screenplay) {
@@ -4932,7 +4960,7 @@ fn run_velocity(op: VelocityOp) -> ExitCode {
                 }
             }
         }
-        VelocityOp::Validate { profile, against, tolerance, window, pretty } => {
+        VelocityOp::Validate { profile, against, tolerance, window, pretty, fps, no_emit_edl } => {
             let p = match read_profile(&profile) {
                 Ok(p) => p,
                 Err(e) => {
@@ -4953,11 +4981,56 @@ fn run_velocity(op: VelocityOp) -> ExitCode {
                 serde_json::to_string(&report).unwrap_or_default()
             };
             println!("{json}");
+
+            if !no_emit_edl && !report.detected_onsets_ms.is_empty() {
+                let duration_ms = (p.duration_secs * 1000.0) as u32;
+                let edl = onsets_to_edl(
+                    &report.detected_onsets_ms,
+                    fps,
+                    "gamut-cuts",
+                    Some(duration_ms),
+                );
+                let edl_path = sibling_edl_path(&against);
+                if let Err(e) = std::fs::write(&edl_path, edl) {
+                    eprintln!("write {}: {e}", edl_path.display());
+                } else {
+                    eprintln!("wrote {}", edl_path.display());
+                }
+            }
+
             if report.ok {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
             }
+        }
+        VelocityOp::OnsetsToEdl { music, fps, format, out } => {
+            if format != "edl" {
+                eprintln!(
+                    "format `{format}` not implemented yet; only `edl` is supported. \
+                     File a follow-up for fcpxml / premiere-marker-csv."
+                );
+                return ExitCode::from(2);
+            }
+            let onsets = match detect_onsets_ms(&music) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("detect onsets: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let edl = onsets_to_edl(&onsets, fps, "gamut-cuts", None);
+            match out {
+                Some(p) => {
+                    if let Err(e) = std::fs::write(&p, edl) {
+                        eprintln!("write {}: {e}", p.display());
+                        return ExitCode::from(2);
+                    }
+                    eprintln!("wrote {} ({} onsets)", p.display(), onsets.len());
+                }
+                None => println!("{edl}"),
+            }
+            ExitCode::SUCCESS
         }
         VelocityOp::RenderCurve { profile, overlay, out } => {
             let p = match read_profile(&profile) {
@@ -4998,6 +5071,17 @@ fn run_velocity(op: VelocityOp) -> ExitCode {
 fn read_profile(path: &PathBuf) -> Result<gamut::velocity::VelocityProfile, String> {
     let src = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     serde_json::from_str(&src).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+fn sibling_edl_path(audio: &Path) -> PathBuf {
+    let mut p = audio.to_path_buf();
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("velocity")
+        .to_owned();
+    p.set_file_name(format!("{stem}.cuts.edl"));
+    p
 }
 
 fn run_screenplay_parse(path: PathBuf, pretty: bool, out: Option<PathBuf>) -> ExitCode {

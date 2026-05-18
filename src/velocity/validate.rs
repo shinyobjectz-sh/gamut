@@ -48,9 +48,13 @@ pub struct ValidationReport {
     pub window_radius_secs: f32,
     /// Total onsets detected across the audio.
     pub onset_count: usize,
-    /// Detected onsets in ms (full list — small enough to be useful in
-    /// the report; readers can downsample if they want).
-    pub onsets_ms: Vec<u32>,
+    /// Onset times (milliseconds from start) detected in the music
+    /// audio. Empty when no audio was inspected. Use these as
+    /// snap-targets for title-card keyframes and shot boundaries —
+    /// per Curious Refuge, "snap title cards to the loudest onset
+    /// within ±1 frame".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_onsets_ms: Vec<u32>,
 }
 
 /// Validate `profile` against the audio at `audio_path`. Tolerance and
@@ -115,7 +119,7 @@ pub fn validate_against_bpm(
         tolerance_bpm,
         window_radius_secs,
         onset_count: onsets.len(),
-        onsets_ms: onsets,
+        detected_onsets_ms: onsets,
     })
 }
 
@@ -144,12 +148,33 @@ mod tests {
             tolerance_bpm: 5.0,
             window_radius_secs: 2.0,
             onset_count: 50,
-            onsets_ms: vec![100, 350, 600],
+            detected_onsets_ms: vec![100, 350, 600],
         };
         let json = serde_json::to_string(&r).unwrap();
         let back: ValidationReport = serde_json::from_str(&json).unwrap();
         assert_eq!(back.total, 2);
-        assert_eq!(back.onsets_ms.len(), 3);
+        assert_eq!(back.detected_onsets_ms.len(), 3);
+    }
+
+    /// Empty `detected_onsets_ms` is skipped by serde and re-defaulted
+    /// on parse — locks the wire-format optionality.
+    #[test]
+    fn empty_onsets_round_trips_via_default() {
+        let r = ValidationReport {
+            ok: true,
+            total: 0,
+            aligned: 0,
+            worst_delta_bpm: 0.0,
+            findings: vec![],
+            tolerance_bpm: 5.0,
+            window_radius_secs: 2.0,
+            onset_count: 0,
+            detected_onsets_ms: vec![],
+        };
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("detected_onsets_ms"), "got {json}");
+        let back: ValidationReport = serde_json::from_str(&json).unwrap();
+        assert!(back.detected_onsets_ms.is_empty());
     }
 
     #[test]
