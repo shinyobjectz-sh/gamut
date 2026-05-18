@@ -547,16 +547,22 @@ enum ImageOp {
     /// seams. Backed by Fal Seedream 4.5 edit (~$0.04/image).
     #[command(name = "scene-still")]
     SceneStill {
-        /// Comma-separated list of public HTTPS URLs (1-10) of
-        /// reference photos. Local paths are not yet accepted here —
+        /// Comma-separated list of public HTTPS URLs of reference
+        /// photos. Up to 10 for Seedream (default), up to 14 for
+        /// `nano-banana-pro`. Local paths are not yet accepted here —
         /// upload + signing UX ships separately (wb-m9qe).
         #[arg(long, value_delimiter = ',')]
         refs: Vec<String>,
         /// Scene prompt — describe environment, lighting, framing.
         #[arg(long)]
         prompt: String,
-        /// Backend identifier. Currently `fal-seedream-v45-edit`.
-        #[arg(long, default_value = "fal-seedream-v45-edit")]
+        /// Backend identifier. Accepts short aliases (`seedream`,
+        /// `nano-banana-pro`) or fully qualified provider ids
+        /// (`fal-seedream-v45-edit`, `fal-nano-banana-pro-edit`).
+        /// Default is Seedream (~$0.04/img, up to 10 refs).
+        /// Use `nano-banana-pro` for hero shots (~$0.24/img, up to
+        /// 14 refs, 4K).
+        #[arg(long, default_value = "seedream")]
         backend: String,
         /// Image-size hint (`landscape_16_9`, `square_hd`, `portrait_4_3`).
         #[arg(long, default_value = "landscape_16_9")]
@@ -1309,7 +1315,8 @@ where
 fn run_image(op: ImageOp) -> ExitCode {
     use gamut::backends::fal::{
         FalBirefnetAdapter, FalClient, FalClipSimilarityAdapter, FalEvfSamAdapter,
-        FalSeedreamEditAdapter, FalVisionVerifyAdapter, RoboflowClient,
+        FalNanoBananaProEditAdapter, FalSeedreamEditAdapter, FalVisionVerifyAdapter,
+        RoboflowClient,
     };
     use gamut::backends::roboflow::RoboflowClipAdapter;
     use gamut::backends::image::{
@@ -1334,7 +1341,7 @@ fn run_image(op: ImageOp) -> ExitCode {
         } => {
             let refs: Vec<String> = refs.into_iter().filter(|s| !s.trim().is_empty()).collect();
             if refs.is_empty() {
-                eprintln!("--refs is empty (need 1-10 HTTPS URLs)");
+                eprintln!("--refs is empty (need 1-10 HTTPS URLs for seedream, 1-14 for nano-banana-pro)");
                 return ExitCode::from(3);
             }
             if let Some(bad) = refs.iter().find(|u| {
@@ -1353,7 +1360,32 @@ fn run_image(op: ImageOp) -> ExitCode {
             } else {
                 RunMode::Live { max_cost_usd: max_cost }
             };
-            let outcome = match backend.as_str() {
+            // Aliases: short identifiers map to fal provider ids so users
+            // can pass `--backend seedream` or `--backend nano-banana-pro`
+            // alongside the fully qualified provider strings.
+            let resolved_backend = match backend.as_str() {
+                "seedream" => "fal-seedream-v45-edit",
+                "nano-banana-pro" | "nbp" => "fal-nano-banana-pro-edit",
+                other => other,
+            };
+            let max_refs_for = |b: &str| -> usize {
+                match b {
+                    "fal-nano-banana-pro-edit" => {
+                        gamut::backends::fal::nano_banana_pro::MAX_REF_IMAGES
+                    }
+                    _ => gamut::backends::fal::seedream::MAX_REF_IMAGES,
+                }
+            };
+            if req.image_urls.len() > max_refs_for(resolved_backend) {
+                eprintln!(
+                    "--refs has {} entries, max {} for backend '{}'",
+                    req.image_urls.len(),
+                    max_refs_for(resolved_backend),
+                    resolved_backend
+                );
+                return ExitCode::from(3);
+            }
+            let outcome = match resolved_backend {
                 "fal-seedream-v45-edit" => {
                     let client = if dry_run {
                         FalClient::with_key("dry-run", &cache)
@@ -1370,10 +1402,41 @@ fn run_image(op: ImageOp) -> ExitCode {
                         }
                     };
                     let adapter = FalSeedreamEditAdapter::new(client);
+                    eprintln!(
+                        "scene-still: backend=fal-seedream-v45-edit refs={} est=${:.4}",
+                        req.image_urls.len(),
+                        adapter.estimate_cost(&req).cost_usd
+                    );
+                    adapter.generate(&req, mode)
+                }
+                "fal-nano-banana-pro-edit" => {
+                    let client = if dry_run {
+                        FalClient::with_key("dry-run", &cache)
+                    } else {
+                        match FalClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend fal-nano-banana-pro-edit: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = FalNanoBananaProEditAdapter::new(client);
+                    eprintln!(
+                        "scene-still: backend=fal-nano-banana-pro-edit refs={} est=${:.4}",
+                        req.image_urls.len(),
+                        adapter.estimate_cost(&req).cost_usd
+                    );
                     adapter.generate(&req, mode)
                 }
                 other => {
-                    eprintln!("unknown --backend '{other}', want fal-seedream-v45-edit");
+                    eprintln!(
+                        "unknown --backend '{other}', want one of: \
+                         seedream | fal-seedream-v45-edit | nano-banana-pro | fal-nano-banana-pro-edit"
+                    );
                     return ExitCode::from(3);
                 }
             };
