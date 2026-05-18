@@ -34,6 +34,7 @@ pub mod backends;
 pub mod grammar;
 pub mod image_analysis;
 pub mod motion;
+pub mod prompts;
 pub mod query;
 pub mod render;
 pub mod render_offline;

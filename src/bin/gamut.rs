@@ -835,9 +835,17 @@ enum ShotOp {
         /// Aspect ratio (`16:9`, `9:16`, `1:1`).
         #[arg(long, default_value = "16:9")]
         aspect: String,
-        /// Negative prompt (things to avoid).
+        /// Negative prompt (things to avoid). Merged with the canonical
+        /// default negatives (wb-ynn0) unless `--no-default-negatives`
+        /// is set.
         #[arg(long)]
         negative: Option<String>,
+        /// Skip the canonical default negative prompt that's normally
+        /// appended to every gen call (wb-ynn0). Use for adversarial
+        /// experiments only — the default reduces unusable outputs by
+        /// ~30% per Artlist's documented number.
+        #[arg(long)]
+        no_default_negatives: bool,
         /// Random seed for reproducibility.
         #[arg(long)]
         seed: Option<u64>,
@@ -900,9 +908,14 @@ enum ShotOp {
         /// Aspect ratio.
         #[arg(long, default_value = "16:9")]
         aspect: String,
-        /// Negative prompt.
+        /// Negative prompt. Merged with the canonical default negatives
+        /// (wb-ynn0) unless `--no-default-negatives` is set.
         #[arg(long)]
         negative: Option<String>,
+        /// Skip the canonical default negative prompt that's normally
+        /// appended to every gen call (wb-ynn0).
+        #[arg(long)]
+        no_default_negatives: bool,
         /// Random seed.
         #[arg(long)]
         seed: Option<u64>,
@@ -2377,6 +2390,7 @@ fn run_shot(op: ShotOp) -> ExitCode {
             duration,
             aspect,
             negative,
+            no_default_negatives,
             seed,
             dry_run,
             max_cost,
@@ -2387,6 +2401,7 @@ fn run_shot(op: ShotOp) -> ExitCode {
             let req = Txt2VidRequest {
                 prompt,
                 negative_prompt: negative,
+                apply_default_negatives: !no_default_negatives,
                 duration_secs: duration,
                 aspect_ratio: aspect,
                 seed,
@@ -2472,6 +2487,7 @@ fn run_shot(op: ShotOp) -> ExitCode {
             duration,
             aspect,
             negative,
+            no_default_negatives,
             seed,
             dry_run,
             max_cost,
@@ -2523,6 +2539,7 @@ fn run_shot(op: ShotOp) -> ExitCode {
                 prompt,
                 last_frame_url,
                 negative_prompt: negative,
+                apply_default_negatives: !no_default_negatives,
                 duration_secs: duration,
                 aspect_ratio: aspect,
                 seed,

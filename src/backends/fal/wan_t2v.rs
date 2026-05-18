@@ -21,6 +21,7 @@ use crate::backends::video::{
 use crate::backends::{
     check_budget, mode_label, BackendCallOutcome, BackendError, CostEstimate, RunMode,
 };
+use crate::prompts::resolve_negative_prompt;
 use serde::{Deserialize, Serialize};
 
 /// Provider id.
@@ -119,12 +120,7 @@ impl Txt2VidGenBackend for FalWanT2vAdapter {
         }
 
         // Live: 1) gen, 2) fetch.
-        let body = FalWanBody {
-            prompt: request.prompt.clone(),
-            negative_prompt: request.negative_prompt.clone(),
-            seed: request.seed,
-            aspect_ratio: request.aspect_ratio.clone(),
-        };
+        let body = build_body(request);
         let parsed: FalWanResponse = self.client.post_sync(MODEL_PATH, &body)?;
         let video_url = parsed.video.url.clone();
         let video_bytes_raw = self.client.fetch_asset(&video_url)?;
@@ -171,6 +167,21 @@ impl Txt2VidGenBackend for FalWanT2vAdapter {
             cost_estimate_usd: estimate.cost_usd,
             mode: mode_label(mode),
         })
+    }
+}
+
+/// Build the JSON body sent to Fal. Pre-fills `negative_prompt` with
+/// the canonical default (merged with any caller-supplied addition)
+/// per wb-ynn0 — agents never have to remember the standard negatives.
+fn build_body(request: &Txt2VidRequest) -> FalWanBody {
+    FalWanBody {
+        prompt: request.prompt.clone(),
+        negative_prompt: resolve_negative_prompt(
+            request.negative_prompt.as_deref(),
+            request.apply_default_negatives,
+        ),
+        seed: request.seed,
+        aspect_ratio: request.aspect_ratio.clone(),
     }
 }
 
@@ -289,6 +300,25 @@ mod tests {
         let parsed: FalWanResponse = serde_json::from_str(body).unwrap();
         assert_eq!(parsed.video.url, "https://fal-cdn.example/wan/abc.mp4");
         assert_eq!(parsed.seed, Some(1177640101));
+    }
+
+    #[test]
+    fn body_pre_fills_default_negative_prompt() {
+        use crate::prompts::DEFAULT_NEGATIVE_PROMPT;
+        let req = Txt2VidRequest::new("a saguaro field at dawn");
+        let body = build_body(&req);
+        assert_eq!(body.negative_prompt.as_deref(), Some(DEFAULT_NEGATIVE_PROMPT));
+    }
+
+    #[test]
+    fn body_merges_caller_negative_prompt_with_default() {
+        use crate::prompts::DEFAULT_NEGATIVE_PROMPT;
+        let mut req = Txt2VidRequest::new("a saguaro field at dawn");
+        req.negative_prompt = Some("ugly, deformed".into());
+        let body = build_body(&req);
+        let np = body.negative_prompt.expect("negative_prompt set");
+        assert!(np.starts_with(DEFAULT_NEGATIVE_PROMPT));
+        assert!(np.ends_with(", ugly, deformed"));
     }
 
     #[test]

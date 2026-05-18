@@ -24,9 +24,16 @@ pub const CLUSTER_IMG2VID: &str = "video_img2vid";
 pub struct Txt2VidRequest {
     /// Text prompt describing the shot.
     pub prompt: String,
-    /// Optional negative prompt (things to avoid).
+    /// Optional negative prompt (things to avoid). Merged with the
+    /// canonical default per wb-ynn0 unless `apply_default_negatives`
+    /// is `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_prompt: Option<String>,
+    /// Append the canonical default negative prompt to every call
+    /// (wb-ynn0). Default `true`; set false for the CLI's rare
+    /// `--no-default-negatives` escape hatch.
+    #[serde(default = "default_apply_negatives")]
+    pub apply_default_negatives: bool,
     /// Desired duration in seconds. Each model has a cap; adapters
     /// clamp as needed.
     #[serde(default = "default_duration")]
@@ -46,6 +53,9 @@ fn default_duration() -> f32 {
 fn default_aspect() -> String {
     "16:9".into()
 }
+fn default_apply_negatives() -> bool {
+    true
+}
 
 impl Txt2VidRequest {
     /// Build a minimum-viable request.
@@ -53,6 +63,7 @@ impl Txt2VidRequest {
         Self {
             prompt: prompt.into(),
             negative_prompt: None,
+            apply_default_negatives: default_apply_negatives(),
             duration_secs: default_duration(),
             aspect_ratio: default_aspect(),
             seed: None,
@@ -106,9 +117,16 @@ pub struct Img2VidRequest {
     /// support it ignore the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_frame_url: Option<String>,
-    /// Optional negative prompt (motion to avoid).
+    /// Optional negative prompt (motion to avoid). Merged with the
+    /// canonical default per wb-ynn0 unless `apply_default_negatives`
+    /// is `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_prompt: Option<String>,
+    /// Append the canonical default negative prompt to every call
+    /// (wb-ynn0). Default `true`; set false for the CLI's rare
+    /// `--no-default-negatives` escape hatch.
+    #[serde(default = "default_apply_negatives")]
+    pub apply_default_negatives: bool,
     /// Desired duration in seconds. Models clamp to their max.
     #[serde(default = "default_duration")]
     pub duration_secs: f32,
@@ -129,6 +147,7 @@ impl Img2VidRequest {
             prompt: prompt.into(),
             last_frame_url: None,
             negative_prompt: None,
+            apply_default_negatives: default_apply_negatives(),
             duration_secs: default_duration(),
             aspect_ratio: default_aspect(),
             seed: None,
@@ -184,6 +203,7 @@ mod tests {
         let req = Txt2VidRequest {
             prompt: "a saguaro at dawn".into(),
             negative_prompt: Some("blurry, low quality".into()),
+            apply_default_negatives: true,
             duration_secs: 5.0,
             aspect_ratio: "16:9".into(),
             seed: Some(42),

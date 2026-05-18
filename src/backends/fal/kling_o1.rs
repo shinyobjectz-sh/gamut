@@ -30,6 +30,7 @@ use crate::backends::video::{
 use crate::backends::{
     check_budget, mode_label, BackendCallOutcome, BackendError, CostEstimate, RunMode,
 };
+use crate::prompts::resolve_negative_prompt;
 use serde::{Deserialize, Serialize};
 
 /// Provider id surfaced in cache keys + manifests.
@@ -192,7 +193,9 @@ fn snap_duration(secs: f32) -> String {
 
 /// Kling accepts only `"16:9" | "9:16" | "1:1"` — pass-through and let
 /// any malformed value surface as an explicit 422 from the API rather
-/// than silently rewriting.
+/// than silently rewriting. `negative_prompt` is pre-filled with the
+/// canonical default per wb-ynn0 (merged with any caller addition) so
+/// agents never have to remember the standard negatives.
 fn build_body(request: &Img2VidRequest) -> FalKlingO1Body {
     FalKlingO1Body {
         prompt: request.prompt.clone(),
@@ -200,7 +203,10 @@ fn build_body(request: &Img2VidRequest) -> FalKlingO1Body {
         end_image_url: request.last_frame_url.clone(),
         duration: snap_duration(request.duration_secs),
         aspect_ratio: request.aspect_ratio.clone(),
-        negative_prompt: request.negative_prompt.clone(),
+        negative_prompt: resolve_negative_prompt(
+            request.negative_prompt.as_deref(),
+            request.apply_default_negatives,
+        ),
         seed: request.seed,
     }
 }
@@ -304,6 +310,25 @@ mod tests {
         let body = build_body(&req);
         let json = serde_json::to_string(&body).unwrap();
         assert!(!json.contains("end_image_url"));
+    }
+
+    #[test]
+    fn body_pre_fills_default_negative_prompt() {
+        use crate::prompts::DEFAULT_NEGATIVE_PROMPT;
+        let req = Img2VidRequest::new("https://x/a.png", "push in");
+        let body = build_body(&req);
+        assert_eq!(body.negative_prompt.as_deref(), Some(DEFAULT_NEGATIVE_PROMPT));
+    }
+
+    #[test]
+    fn body_merges_caller_negative_prompt_with_default() {
+        use crate::prompts::DEFAULT_NEGATIVE_PROMPT;
+        let mut req = Img2VidRequest::new("https://x/a.png", "push in");
+        req.negative_prompt = Some("morphing".into());
+        let body = build_body(&req);
+        let np = body.negative_prompt.expect("set");
+        assert!(np.starts_with(DEFAULT_NEGATIVE_PROMPT));
+        assert!(np.ends_with(", morphing"));
     }
 
     #[test]

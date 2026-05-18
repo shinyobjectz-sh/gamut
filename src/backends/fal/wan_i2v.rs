@@ -14,6 +14,7 @@ use crate::backends::video::{
 use crate::backends::{
     check_budget, mode_label, BackendCallOutcome, BackendError, CostEstimate, RunMode,
 };
+use crate::prompts::resolve_negative_prompt;
 use serde::{Deserialize, Serialize};
 
 /// Provider id.
@@ -109,12 +110,7 @@ impl Img2VidGenBackend for FalWanI2vAdapter {
             });
         }
 
-        let body = FalWanI2vBody {
-            prompt: request.prompt.clone(),
-            image_url: request.image.clone(),
-            negative_prompt: request.negative_prompt.clone(),
-            seed: request.seed,
-        };
+        let body = build_body(request);
         let parsed: FalWanI2vResponse = self.client.post_sync(MODEL_PATH, &body)?;
         let video_url = parsed.video.url.clone();
         let video_bytes_raw = self.client.fetch_asset(&video_url)?;
@@ -158,6 +154,21 @@ impl Img2VidGenBackend for FalWanI2vAdapter {
             cost_estimate_usd: estimate.cost_usd,
             mode: mode_label(mode),
         })
+    }
+}
+
+/// Build the JSON body sent to Fal. Pre-fills `negative_prompt` with
+/// the canonical default (merged with any caller-supplied addition)
+/// per wb-ynn0 — agents never have to remember the standard negatives.
+fn build_body(request: &Img2VidRequest) -> FalWanI2vBody {
+    FalWanI2vBody {
+        prompt: request.prompt.clone(),
+        image_url: request.image.clone(),
+        negative_prompt: resolve_negative_prompt(
+            request.negative_prompt.as_deref(),
+            request.apply_default_negatives,
+        ),
+        seed: request.seed,
     }
 }
 
@@ -227,6 +238,25 @@ mod tests {
         assert_eq!(out.response.provider, PROVIDER);
         assert_eq!(out.response.width, DEFAULT_WIDTH);
         assert!(out.response.video_path.to_string_lossy().ends_with(".mp4"));
+    }
+
+    #[test]
+    fn body_pre_fills_default_negative_prompt() {
+        use crate::prompts::DEFAULT_NEGATIVE_PROMPT;
+        let req = Img2VidRequest::new("https://example.com/car.png", "slow push in");
+        let body = build_body(&req);
+        assert_eq!(body.negative_prompt.as_deref(), Some(DEFAULT_NEGATIVE_PROMPT));
+    }
+
+    #[test]
+    fn body_merges_caller_negative_prompt_with_default() {
+        use crate::prompts::DEFAULT_NEGATIVE_PROMPT;
+        let mut req = Img2VidRequest::new("https://example.com/car.png", "slow push in");
+        req.negative_prompt = Some("morphing".into());
+        let body = build_body(&req);
+        let np = body.negative_prompt.expect("set");
+        assert!(np.starts_with(DEFAULT_NEGATIVE_PROMPT));
+        assert!(np.ends_with(", morphing"));
     }
 
     #[test]
