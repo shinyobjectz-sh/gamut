@@ -15,6 +15,7 @@
 //! - [`contrast::analyze`] — WCAG contrast check for a candidate text
 //!   region + color; suggests a scrim if below threshold.
 
+pub mod concat;
 pub mod contrast;
 pub mod face_refine;
 pub mod negative_space;

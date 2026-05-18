@@ -1189,6 +1189,75 @@ enum ShotOp {
         #[arg(long)]
         pretty: bool,
     },
+    /// Drop a product into a scene with lighting integration. Wraps
+    /// the three-step Insert-Anything pattern the wb-j1ef.2 spike
+    /// validated: local horizontal concat of `<product>` + `<scene>`,
+    /// a single Fal Kontext Max call with the spike's load-bearing
+    /// instruction, then a Roboflow-CLIP identity-similarity gate
+    /// against the original product (Kontext tends to lightly repaint
+    /// the subject).
+    ///
+    /// Cost band: ~$0.08 per call (Kontext only; concat + identity
+    /// check are free / cheap). Latency band: ~12s wall.
+    ///
+    /// Use this verb when the goal is "place my product in this
+    /// environment with believable light + shadow." When pixel-
+    /// identical subject preservation matters, use `image composite`
+    /// against a pre-removed background instead.
+    #[command(name = "insert-into-scene")]
+    InsertIntoScene {
+        /// Product source — local path or URL. Becomes the LEFT half
+        /// of the concat input. Alpha is composited onto white before
+        /// concat so Kontext doesn't see a transparent hole.
+        #[arg(long)]
+        product: String,
+        /// Scene source — local path or URL. Becomes the RIGHT half
+        /// of the concat input. The instruction tells Kontext to
+        /// leave this half's composition unchanged.
+        #[arg(long)]
+        scene: String,
+        /// Threshold for the post-Kontext identity-similarity gate
+        /// (cosine sim, 0..1). The spike noted subtle case-shape +
+        /// dial-repaint drift on a wristwatch; `0.70` is the
+        /// conservative default that catches that while passing
+        /// faithful renders.
+        #[arg(long, default_value_t = 0.70)]
+        threshold: f32,
+        /// Re-roll up to N times (cap 3) with bumped seeds when the
+        /// identity gate fails. Without this flag, drift is reported
+        /// as a warning and the result is returned anyway — the
+        /// spike's stance: production-safe behavior is opt-in.
+        #[arg(long)]
+        strict_identity: bool,
+        /// Optional random seed for the initial Kontext call. Re-rolls
+        /// (with `--strict-identity`) bump from here.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Backend for the merge step. Currently `fal-flux-kontext-max`.
+        #[arg(long, default_value = "fal-flux-kontext-max")]
+        backend: String,
+        /// Backend for the identity-similarity gate.
+        /// `fal-clip-similarity` (default) accepts both HTTPS and
+        /// `data:` URLs, so local-file products work without a public
+        /// upload. `roboflow-clip` is HTTPS-only.
+        #[arg(long, default_value = "fal-clip-similarity")]
+        identity_backend: String,
+        /// Emit the planned request without hitting any API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend (covers Kontext + every re-roll combined).
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Output path for the merged PNG.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -2787,6 +2856,33 @@ fn run_shot(op: ShotOp) -> ExitCode {
             out,
             pretty,
         }),
+        ShotOp::InsertIntoScene {
+            product,
+            scene,
+            threshold,
+            strict_identity,
+            seed,
+            backend,
+            identity_backend,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        } => run_shot_insert_into_scene(InsertIntoSceneArgs {
+            product,
+            scene,
+            threshold,
+            strict_identity,
+            seed,
+            backend,
+            identity_backend,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        }),
     }
 }
 
@@ -3563,6 +3659,346 @@ fn run_shot_fix_from_verify(
         formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
     );
     ExitCode::SUCCESS
+}
+
+/// Argument bundle for `run_shot_insert_into_scene`. Keeps the handler
+/// signature manageable — twelve knobs all surface through the CLI.
+struct InsertIntoSceneArgs {
+    product: String,
+    scene: String,
+    threshold: f32,
+    strict_identity: bool,
+    seed: Option<u64>,
+    backend: String,
+    identity_backend: String,
+    dry_run: bool,
+    max_cost: f32,
+    cache: PathBuf,
+    out: Option<PathBuf>,
+    pretty: bool,
+}
+
+/// Literal instruction the wb-j1ef.2 spike found effective. Do not
+/// re-engineer this — the phrasing about LEFT/RIGHT halves and "output
+/// only the merged scene without the side-by-side layout" is load-
+/// bearing.
+const INSERT_INTO_SCENE_INSTRUCTION: &str = "merge these two reference images: take the product from the LEFT half and place it naturally into the scene from the RIGHT half, matching the right-half's lighting direction, color temperature, and shadow geometry; output only the merged scene without the side-by-side layout, leave the right-half scene composition unchanged";
+
+/// Cap on `--strict-identity` re-rolls.
+const INSERT_INTO_SCENE_MAX_RETRIES: u32 = 3;
+
+fn run_shot_insert_into_scene(a: InsertIntoSceneArgs) -> ExitCode {
+    use gamut::backends::fal::{FalClient, FalClipSimilarityAdapter, FalKontextMaxAdapter};
+    use gamut::backends::image::{
+        IdentityCheckRequest, IdentitySimilarityBackend, InstructionEditBackend,
+        InstructionEditRequest,
+    };
+    use gamut::backends::roboflow::RoboflowClipAdapter;
+    use gamut::backends::{fal::RoboflowClient, BackendError, RunMode};
+    use gamut::image_analysis::concat::concat_horizontal;
+
+    if a.backend != "fal-flux-kontext-max" {
+        eprintln!(
+            "unknown --backend '{}', want fal-flux-kontext-max",
+            a.backend
+        );
+        return ExitCode::from(3);
+    }
+    if a.identity_backend != "roboflow-clip" && a.identity_backend != "fal-clip-similarity" {
+        eprintln!(
+            "unknown --identity-backend '{}', want roboflow-clip|fal-clip-similarity",
+            a.identity_backend
+        );
+        return ExitCode::from(3);
+    }
+
+    let product_local = match resolve_local_path(&a.product) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("shot insert-into-scene --product: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let scene_local = match resolve_local_path(&a.scene) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("shot insert-into-scene --scene: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let concat_dir = a.cache.join("insert-into-scene");
+    if let Err(e) = std::fs::create_dir_all(&concat_dir) {
+        eprintln!("shot insert-into-scene: prepare cache dir: {e}");
+        return ExitCode::from(2);
+    }
+    let concat_name = format!(
+        "concat-{}.png",
+        short_digest(&format!("{}|{}", product_local.display(), scene_local.display()))
+    );
+    let concat_path = concat_dir.join(concat_name);
+    let concat_out = match concat_horizontal(&product_local, &scene_local, &concat_path) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("shot insert-into-scene: concat: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let concat_url = match image_arg_to_url(concat_path.to_str().unwrap_or("")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("shot insert-into-scene: encode concat: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let product_url = match image_arg_to_url(&a.product) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("shot insert-into-scene --product: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mode = if a.dry_run {
+        RunMode::DryRun
+    } else {
+        RunMode::Live {
+            max_cost_usd: a.max_cost,
+        }
+    };
+
+    let client = if a.dry_run {
+        FalClient::with_key("dry-run", &a.cache)
+    } else {
+        match FalClient::from_env(&a.cache) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("backend fal-flux-kontext-max: {e}");
+                if let BackendError::MissingCredential(name) = &e {
+                    eprintln!("set {name} or pass --dry-run to preview.");
+                }
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let kontext = FalKontextMaxAdapter::new(client);
+
+    let identity_adapter: Option<Box<dyn IdentitySimilarityBackend>> = if a.dry_run {
+        None
+    } else {
+        match a.identity_backend.as_str() {
+            "roboflow-clip" => {
+                let rf_client = match RoboflowClient::from_env(&a.cache) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("backend roboflow-clip: {e}");
+                        if let BackendError::MissingCredential(name) = &e {
+                            eprintln!("set {name} to enable the identity gate or pass --dry-run.");
+                        }
+                        return ExitCode::from(2);
+                    }
+                };
+                Some(Box::new(RoboflowClipAdapter::new(rf_client)))
+            }
+            "fal-clip-similarity" => {
+                let fal_client = match FalClient::from_env(&a.cache) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("backend fal-clip-similarity: {e}");
+                        if let BackendError::MissingCredential(name) = &e {
+                            eprintln!("set {name} to enable the identity gate or pass --dry-run.");
+                        }
+                        return ExitCode::from(2);
+                    }
+                };
+                Some(Box::new(FalClipSimilarityAdapter::new(fal_client)))
+            }
+            _ => unreachable!(),
+        }
+    };
+
+    let mut req = InstructionEditRequest::new(concat_url, INSERT_INTO_SCENE_INSTRUCTION);
+    req.seed = a.seed;
+
+    let max_attempts = if a.strict_identity {
+        INSERT_INTO_SCENE_MAX_RETRIES
+    } else {
+        1
+    };
+    let mut attempts: Vec<serde_json::Value> = Vec::new();
+    let mut last_outcome = None;
+    let mut last_identity = None;
+    let mut accepted = false;
+
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            req.seed = Some(a.seed.unwrap_or(0).wrapping_add(attempt as u64));
+        }
+        let outcome = match kontext.instruction_edit(&req, mode) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("shot insert-into-scene: {e}");
+                return ExitCode::from(2);
+            }
+        };
+
+        let mut identity_payload: Option<serde_json::Value> = None;
+        let mut identity_passed = true;
+        if let Some(adapter) = identity_adapter.as_ref() {
+            if outcome.response.image_bytes > 0 {
+                let candidate_url = match image_arg_to_url(
+                    outcome.response.image_path.to_str().unwrap_or(""),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("shot insert-into-scene: encode merged: {e}");
+                        return ExitCode::from(2);
+                    }
+                };
+                let id_req =
+                    IdentityCheckRequest::new(product_url.clone(), candidate_url);
+                match adapter.check(&id_req, a.threshold, mode) {
+                    Ok(id_outcome) => {
+                        identity_passed = id_outcome.response.passes_threshold;
+                        identity_payload = Some(serde_json::json!({
+                            "provider": id_outcome.provider,
+                            "similarity": id_outcome.response.similarity,
+                            "passes_threshold": id_outcome.response.passes_threshold,
+                            "threshold": id_outcome.response.threshold,
+                            "cost_estimate_usd": id_outcome.cost_estimate_usd,
+                        }));
+                        last_identity = identity_payload.clone();
+                    }
+                    Err(e) => {
+                        if a.strict_identity {
+                            eprintln!("shot insert-into-scene: identity gate: {e}");
+                            return ExitCode::from(2);
+                        }
+                        eprintln!(
+                            "shot insert-into-scene: identity gate skipped — {e}"
+                        );
+                        identity_payload = Some(serde_json::json!({
+                            "skipped": true,
+                            "reason": e.to_string(),
+                        }));
+                        last_identity = identity_payload.clone();
+                    }
+                }
+            }
+        }
+
+        attempts.push(serde_json::json!({
+            "attempt": attempt + 1,
+            "seed": req.seed,
+            "kontext": {
+                "provider": outcome.provider,
+                "request_hash": outcome.request_hash,
+                "cached": outcome.cached,
+                "cost_estimate_usd": outcome.cost_estimate_usd,
+                "image_path": outcome.response.image_path,
+                "width": outcome.response.width,
+                "height": outcome.response.height,
+            },
+            "identity": identity_payload,
+        }));
+
+        last_outcome = Some(outcome);
+        if identity_passed {
+            accepted = true;
+            break;
+        }
+        if !a.strict_identity {
+            break;
+        }
+    }
+
+    let outcome = match last_outcome {
+        Some(o) => o,
+        None => {
+            eprintln!("shot insert-into-scene: no Kontext attempt ran");
+            return ExitCode::from(2);
+        }
+    };
+
+    if let Some(dest) = a.out.as_ref() {
+        if outcome.response.image_bytes > 0 {
+            if let Err(e) = std::fs::copy(&outcome.response.image_path, dest) {
+                eprintln!(
+                    "copy {} → {}: {e}",
+                    outcome.response.image_path.display(),
+                    dest.display()
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let identity_warning = !accepted && last_identity.is_some();
+    if identity_warning {
+        eprintln!(
+            "shot insert-into-scene: identity drift — similarity below threshold {:.2}",
+            a.threshold
+        );
+    }
+
+    let payload = serde_json::json!({
+        "mode": outcome.mode,
+        "provider": outcome.provider,
+        "instruction": INSERT_INTO_SCENE_INSTRUCTION,
+        "concat": {
+            "path": concat_out.path,
+            "width": concat_out.width,
+            "height": concat_out.height,
+            "left_width": concat_out.left_width,
+            "right_width": concat_out.right_width,
+        },
+        "attempts": attempts,
+        "accepted": accepted,
+        "identity": last_identity,
+        "result": outcome.response,
+        "cost_estimate_usd": outcome.cost_estimate_usd,
+        "strict_identity": a.strict_identity,
+        "threshold": a.threshold,
+    });
+    let formatted = if a.pretty {
+        serde_json::to_string_pretty(&payload)
+    } else {
+        serde_json::to_string(&payload)
+    };
+    println!(
+        "{}",
+        formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+    );
+
+    if a.strict_identity && !accepted {
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
+fn resolve_local_path(arg: &str) -> Result<PathBuf, String> {
+    if arg.is_empty() {
+        return Err("argument is empty".into());
+    }
+    if arg.starts_with("http://") || arg.starts_with("https://") || arg.starts_with("data:") {
+        return Err(format!(
+            "URL inputs not supported for the concat step — pass a local file path, got {arg}"
+        ));
+    }
+    let p = PathBuf::from(arg);
+    if !p.exists() {
+        return Err(format!("file does not exist: {}", p.display()));
+    }
+    Ok(p)
+}
+
+fn short_digest(s: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
 /// Parse `Finding`s out of a verify-shot report. Accepts both the
@@ -5130,5 +5566,53 @@ mod image_arg_tests {
     fn empty_arg_errors_clearly() {
         let err = image_arg_to_url("").unwrap_err();
         assert!(err.contains("empty"), "error should mention empty: {err}");
+    }
+}
+
+#[cfg(test)]
+mod insert_into_scene_tests {
+    use super::*;
+
+    #[test]
+    fn instruction_matches_spike_recipe() {
+        let expected = "merge these two reference images: take the product from the LEFT half and place it naturally into the scene from the RIGHT half, matching the right-half's lighting direction, color temperature, and shadow geometry; output only the merged scene without the side-by-side layout, leave the right-half scene composition unchanged";
+        assert_eq!(INSERT_INTO_SCENE_INSTRUCTION, expected);
+    }
+
+    #[test]
+    fn instruction_keeps_load_bearing_phrases() {
+        let i = INSERT_INTO_SCENE_INSTRUCTION;
+        assert!(i.contains("LEFT half"));
+        assert!(i.contains("RIGHT half"));
+        assert!(i.contains("output only the merged scene without the side-by-side layout"));
+        assert!(i.contains("leave the right-half scene composition unchanged"));
+    }
+
+    #[test]
+    fn retry_cap_matches_spec() {
+        assert_eq!(INSERT_INTO_SCENE_MAX_RETRIES, 3);
+    }
+
+    #[test]
+    fn resolve_local_path_rejects_https() {
+        let err = resolve_local_path("https://example.com/x.png").unwrap_err();
+        assert!(err.contains("URL inputs not supported"));
+    }
+
+    #[test]
+    fn resolve_local_path_rejects_missing_file() {
+        let err = resolve_local_path("/nonexistent/insert-into-scene-x.png").unwrap_err();
+        assert!(err.contains("does not exist"));
+    }
+
+    #[test]
+    fn resolve_local_path_accepts_real_file() {
+        let dir = std::env::temp_dir().join("gamut-insert-into-scene-resolve");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.png");
+        std::fs::write(&p, b"x").unwrap();
+        let out = resolve_local_path(p.to_str().unwrap()).unwrap();
+        assert_eq!(out, p);
     }
 }
