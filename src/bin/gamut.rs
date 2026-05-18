@@ -238,6 +238,48 @@ enum Cmd {
         #[command(subcommand)]
         op: BriefOp,
     },
+    /// LLM-as-creative-director — populates L-Storyboard shot
+    /// attributes (subject / action / scene / camera / lens / lighting
+    /// / style) for every shot via one LLM call. Replaces template
+    /// prompt assembly. Per the May-2026 ComfyUI commercial-workflow
+    /// audit, 9 of 15 production pipelines do this.
+    Director {
+        #[command(subcommand)]
+        op: DirectorOp,
+    },
+}
+
+#[derive(Subcommand)]
+enum DirectorOp {
+    /// Synthesize L-Storyboard `attributes` for every shot in a
+    /// storyboard. Reads a brief (Markdown/plain text) and a
+    /// storyboard JSON; sends one LLM call to `fal-ai/any-llm`
+    /// (Gemini 2.5 Pro by default); merges returned attributes onto
+    /// each shot; writes the populated storyboard.
+    Synthesize {
+        /// Path to the brief — Markdown, plain text, anything.
+        brief: PathBuf,
+        /// Path to the input storyboard JSON. Existing `attributes`
+        /// blocks are overwritten.
+        storyboard: PathBuf,
+        /// Output path for the populated storyboard JSON.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// LLM choice: `gemini` (default, fal-ai/any-llm →
+        /// google/gemini-2.5-pro) or `claude` (anthropic/claude-opus-4-7).
+        #[arg(long, default_value = "gemini")]
+        model: String,
+        /// Optional style override applied to every shot (e.g.
+        /// `"A24-flavored, 35mm grain, dusk palette"`).
+        #[arg(long)]
+        style_anchor: Option<String>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+        /// Cache root for the underlying FAL client.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1381,6 +1423,7 @@ fn main() -> ExitCode {
         Cmd::Image { op } => run_image(op),
         Cmd::Music { op } => run_music(op),
         Cmd::Brief { op } => run_brief(op),
+        Cmd::Director { op } => run_director(op),
     }
 }
 
@@ -1422,6 +1465,133 @@ fn run_brief(op: BriefOp) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+    }
+}
+
+fn run_director(op: DirectorOp) -> ExitCode {
+    use gamut::backends::fal::FalClient;
+    use gamut::director::{
+        resolve_model_flag, synthesize_shot_attributes, DirectorRequest,
+        FalAnyLlmBackend, ShotSkeleton,
+    };
+    use gamut::storyboard::Storyboard;
+
+    let DirectorOp::Synthesize {
+        brief,
+        storyboard,
+        out,
+        model,
+        style_anchor,
+        pretty,
+        cache,
+    } = op;
+
+    let brief_text = match std::fs::read_to_string(&brief) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("read {}: {e}", brief.display());
+            return ExitCode::from(2);
+        }
+    };
+    let sb_src = match std::fs::read_to_string(&storyboard) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("read {}: {e}", storyboard.display());
+            return ExitCode::from(2);
+        }
+    };
+    let mut sb: Storyboard = match serde_json::from_str(&sb_src) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("parse {}: {e}", storyboard.display());
+            return ExitCode::from(2);
+        }
+    };
+    if sb.shots.is_empty() {
+        eprintln!("storyboard has zero shots; nothing to synthesize");
+        return ExitCode::from(2);
+    }
+
+    let shots: Vec<ShotSkeleton> = sb
+        .shots
+        .iter()
+        .map(|s| ShotSkeleton {
+            id: s.id.clone(),
+            subject: s.subject.clone(),
+            action: shot_action_phrase(s),
+        })
+        .collect();
+
+    let client = match FalClient::from_env(&cache) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("director: FAL client: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let routed = resolve_model_flag(&model);
+    let llm = FalAnyLlmBackend::new(client, routed);
+
+    let req = DirectorRequest {
+        brief: brief_text,
+        shots,
+        style_anchor,
+    };
+
+    let attrs = match synthesize_shot_attributes(req, &llm) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("director: {e}");
+            return ExitCode::from(3);
+        }
+    };
+
+    for (id, a) in &attrs {
+        if let Some(shot) = sb.shots.iter_mut().find(|s| &s.id == id) {
+            shot.attributes = Some(a.clone());
+        }
+    }
+
+    let serialized = if pretty {
+        serde_json::to_string_pretty(&sb)
+    } else {
+        serde_json::to_string(&sb)
+    };
+    let json = match serialized {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("serialize: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = std::fs::write(&out, json) {
+        eprintln!("write {}: {e}", out.display());
+        return ExitCode::from(2);
+    }
+    eprintln!(
+        "director: populated {} of {} shots → {} (model: {routed})",
+        attrs.len(),
+        sb.shots.len(),
+        out.display()
+    );
+    ExitCode::SUCCESS
+}
+
+/// Pull a human-readable action phrase out of the shot's `Generation`
+/// payload. The director uses it as the `action` slot in the skeleton.
+fn shot_action_phrase(shot: &gamut::storyboard::Shot) -> String {
+    use gamut::storyboard::Generation;
+    match &shot.generation {
+        Generation::Img2Vid { motion_prompt, .. } if !motion_prompt.trim().is_empty() => {
+            motion_prompt.clone()
+        }
+        Generation::Txt2Vid { prompt, .. } if !prompt.trim().is_empty() => prompt.clone(),
+        Generation::Controlnet { prompt, .. } if !prompt.trim().is_empty() => {
+            prompt.clone()
+        }
+        Generation::StockSearch { query, .. } if !query.trim().is_empty() => query.clone(),
+        Generation::Native { html } => format!("native render: {html}"),
+        _ => "unspecified".into(),
     }
 }
 
