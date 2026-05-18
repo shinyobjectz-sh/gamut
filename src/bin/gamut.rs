@@ -671,6 +671,36 @@ enum ImageOp {
         #[arg(long, default_value_t = 0.55)]
         y_offset: f32,
     },
+    /// Pre-render verification gate — feed an image to a vision-language
+    /// model and grade it against a list of yes/no criteria from the
+    /// brief (subject identity, bystanders, baked-in watermarks). Used
+    /// before paid render+mux so the agent doesn't ship a broken
+    /// commercial. Backed by Fal `any-llm/vision` router (~$0.01/call).
+    #[command(name = "verify-shot")]
+    VerifyShot {
+        /// URL or local path to the image to grade. Local paths are
+        /// converted to `data:` URLs via the shared helper.
+        image: String,
+        /// One criterion. Repeat the flag for multiple. Phrase each as
+        /// a positive claim: `--criteria "subject is a green Porsche"`.
+        #[arg(long = "criteria")]
+        criteria: Vec<String>,
+        /// Backend identifier. Currently `fal-vision-verify`.
+        #[arg(long, default_value = "fal-vision-verify")]
+        backend: String,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend permitted.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1109,10 +1139,12 @@ where
 fn run_image(op: ImageOp) -> ExitCode {
     use gamut::backends::fal::{
         FalBirefnetAdapter, FalClient, FalEvfSamAdapter, FalSeedreamEditAdapter,
+        FalVisionVerifyAdapter,
     };
     use gamut::backends::image::{
         compose, BgRemoveBackend, BgRemoveRequest, RefConditionedImgGenBackend,
         RefConditionedImgRequest, SegmentByTextBackend, SegmentByTextRequest,
+        VisionVerifyBackend, VisionVerifyRequest,
     };
     use gamut::backends::{BackendError, RunMode};
     use gamut::image_analysis;
@@ -1434,6 +1466,87 @@ fn run_image(op: ImageOp) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("image bg-remove: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        ImageOp::VerifyShot {
+            image,
+            criteria,
+            backend,
+            dry_run,
+            max_cost,
+            cache,
+            pretty,
+        } => {
+            if criteria.is_empty() {
+                eprintln!("image verify-shot: at least one --criteria flag is required");
+                return ExitCode::from(2);
+            }
+            let image = match image_arg_to_url(&image) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("image verify-shot: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let req = VisionVerifyRequest::new(image, criteria);
+            let mode = if dry_run {
+                RunMode::DryRun
+            } else {
+                RunMode::Live { max_cost_usd: max_cost }
+            };
+            let outcome = match backend.as_str() {
+                "fal-vision-verify" => {
+                    let client = if dry_run {
+                        FalClient::with_key("dry-run", &cache)
+                    } else {
+                        match FalClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend fal-vision-verify: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = FalVisionVerifyAdapter::new(client);
+                    adapter.verify(&req, mode)
+                }
+                other => {
+                    eprintln!("unknown --backend '{other}', want fal-vision-verify");
+                    return ExitCode::from(3);
+                }
+            };
+            match outcome {
+                Ok(outcome) => {
+                    let payload = serde_json::json!({
+                        "mode": outcome.mode,
+                        "provider": outcome.provider,
+                        "request_hash": outcome.request_hash,
+                        "cached": outcome.cached,
+                        "cost_estimate_usd": outcome.cost_estimate_usd,
+                        "result": outcome.response,
+                    });
+                    let formatted = if pretty {
+                        serde_json::to_string_pretty(&payload)
+                    } else {
+                        serde_json::to_string(&payload)
+                    };
+                    println!("{}", formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#)));
+                    let exit = if outcome.response.overall_pass {
+                        ExitCode::SUCCESS
+                    } else {
+                        // Non-zero exit when any criterion fails — callers can
+                        // gate the render pipeline on this.
+                        ExitCode::from(1)
+                    };
+                    exit
+                }
+                Err(e) => {
+                    eprintln!("image verify-shot: {e}");
                     ExitCode::from(2)
                 }
             }
