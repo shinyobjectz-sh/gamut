@@ -128,6 +128,32 @@ impl AssetCache {
             .join(provider)
             .join(format!("{request_hash}.manifest.json"))
     }
+
+    /// Resolve the path a binary asset should live at, side-by-side with
+    /// its manifest. `ext` is the file extension *without* the dot.
+    pub fn asset_path(&self, provider: &str, request_hash: &str, ext: &str) -> PathBuf {
+        self.root
+            .join(provider)
+            .join(format!("{request_hash}.{ext}"))
+    }
+
+    /// Write a binary asset alongside its manifest entry. Creates the
+    /// provider subdir if needed. Returns the absolute path written.
+    pub fn write_asset(
+        &self,
+        provider: &str,
+        request_hash: &str,
+        ext: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf, BackendError> {
+        let dir = self.root.join(provider);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| BackendError::Cache(format!("mkdir {}: {e}", dir.display())))?;
+        let path = self.asset_path(provider, request_hash, ext);
+        std::fs::write(&path, bytes)
+            .map_err(|e| BackendError::Cache(format!("write {}: {e}", path.display())))?;
+        Ok(path)
+    }
 }
 
 /// Current UTC timestamp formatted as RFC3339-ish (`YYYY-MM-DDTHH:MM:SSZ`).

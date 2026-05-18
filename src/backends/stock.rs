@@ -130,17 +130,9 @@ pub trait StockSearchBackend {
     ) -> Result<BackendCallOutcome<StockSearchResult>, BackendError>;
 }
 
-/// Guardrail used by adapters — enforce the budget gate uniformly.
-pub(crate) fn check_budget(estimate: &CostEstimate, mode: RunMode) -> Result<(), BackendError> {
-    let budget = mode.max_cost_usd();
-    if estimate.cost_usd > budget + 1e-6 {
-        return Err(BackendError::OverBudget {
-            estimate: estimate.cost_usd,
-            budget,
-        });
-    }
-    Ok(())
-}
+// Re-export the centralized budget gate so existing adapter code still
+// compiles against `crate::backends::stock::check_budget`.
+pub(crate) use crate::backends::check_budget;
 
 #[cfg(test)]
 mod tests {
@@ -163,31 +155,5 @@ mod tests {
         assert_eq!(back.orientation, Some(Orientation::Landscape));
     }
 
-    #[test]
-    fn budget_gate_allows_free_estimate() {
-        let est = CostEstimate {
-            provider: "pexels".into(),
-            cost_usd: 0.0,
-            explanation: "free".into(),
-        };
-        assert!(check_budget(&est, RunMode::DryRun).is_ok());
-        assert!(check_budget(&est, RunMode::Live { max_cost_usd: 0.0 }).is_ok());
-    }
-
-    #[test]
-    fn budget_gate_rejects_over_budget() {
-        let est = CostEstimate {
-            provider: "x".into(),
-            cost_usd: 0.50,
-            explanation: "test".into(),
-        };
-        let err = check_budget(&est, RunMode::Live { max_cost_usd: 0.10 }).unwrap_err();
-        match err {
-            BackendError::OverBudget { estimate, budget } => {
-                assert!((estimate - 0.50).abs() < 1e-6);
-                assert!((budget - 0.10).abs() < 1e-6);
-            }
-            other => panic!("expected OverBudget, got {other:?}"),
-        }
-    }
+    // Centralized budget gate is now covered by `backends::mod.rs` tests.
 }

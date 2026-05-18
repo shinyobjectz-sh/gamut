@@ -31,13 +31,16 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod cache;
+pub mod elevenlabs;
 pub mod pexels;
 pub mod pond5;
 pub mod stock;
+pub mod tts;
 
 pub use stock::{
     Orientation, StockItem, StockSearchBackend, StockSearchRequest, StockSearchResult,
 };
+pub use tts::{TtsRequest, TtsResult, VoiceIdTtsBackend};
 
 /// Whether an adapter actually hits the API or just emits the request
 /// spec it *would* send.
@@ -156,6 +159,25 @@ pub(crate) fn mode_label(mode: RunMode) -> &'static str {
     }
 }
 
+/// Centralized budget gate used by every cluster trait. Dry-run mode
+/// always passes (no actual spend); live mode rejects when the estimate
+/// exceeds the configured budget.
+pub(crate) fn check_budget(estimate: &CostEstimate, mode: RunMode) -> Result<(), BackendError> {
+    match mode {
+        RunMode::DryRun => Ok(()),
+        RunMode::Live { max_cost_usd } => {
+            if estimate.cost_usd > max_cost_usd + 1e-6 {
+                Err(BackendError::OverBudget {
+                    estimate: estimate.cost_usd,
+                    budget: max_cost_usd,
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +205,26 @@ mod tests {
     fn mode_label_is_canonical() {
         assert_eq!(mode_label(RunMode::DryRun), "dry-run");
         assert_eq!(mode_label(RunMode::Live { max_cost_usd: 0.0 }), "live");
+    }
+
+    #[test]
+    fn dry_run_bypasses_budget_gate() {
+        let est = CostEstimate {
+            provider: "x".into(),
+            cost_usd: 999.0,
+            explanation: "expensive".into(),
+        };
+        assert!(check_budget(&est, RunMode::DryRun).is_ok());
+    }
+
+    #[test]
+    fn live_mode_respects_budget() {
+        let est = CostEstimate {
+            provider: "x".into(),
+            cost_usd: 0.50,
+            explanation: "test".into(),
+        };
+        assert!(check_budget(&est, RunMode::Live { max_cost_usd: 1.0 }).is_ok());
+        assert!(check_budget(&est, RunMode::Live { max_cost_usd: 0.1 }).is_err());
     }
 }

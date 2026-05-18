@@ -212,6 +212,12 @@ enum Cmd {
         #[command(subcommand)]
         op: ShotOp,
     },
+    /// Dialogue / voice tools — TTS, voice conversion, transcription
+    /// (per Phase 3+6 of the screenplay-to-MP4 epic).
+    Dialogue {
+        #[command(subcommand)]
+        op: DialogueOp,
+    },
 }
 
 #[derive(Subcommand)]
@@ -347,6 +353,52 @@ enum TransitionsOp {
 }
 
 #[derive(Subcommand)]
+enum DialogueOp {
+    /// Text-to-speech across the `VoiceIdTts` cluster (ElevenLabs
+    /// primary). Caches the result by request hash; identical requests
+    /// return the cached MP3 with no re-billing.
+    Tts {
+        /// Text to synthesize.
+        text: String,
+        /// Voice id (provider-specific). Defaults to ElevenLabs
+        /// "Rachel" — pass `--voice <id>` to override.
+        #[arg(long, default_value = "21m00Tcm4TlvDq8ikWAM")]
+        voice: String,
+        /// Backend identifier. Currently only `elevenlabs`.
+        #[arg(long, default_value = "elevenlabs")]
+        backend: String,
+        /// Model id override (provider-specific).
+        #[arg(long)]
+        model: Option<String>,
+        /// Voice stability (0.0–1.0).
+        #[arg(long)]
+        stability: Option<f32>,
+        /// Voice similarity boost (0.0–1.0).
+        #[arg(long)]
+        similarity: Option<f32>,
+        /// Voice style exaggeration (0.0–1.0).
+        #[arg(long)]
+        style: Option<f32>,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend permitted for this call.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Optional destination path. When set, the cached MP3 is
+        /// copied here as a convenience.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ShotOp {
     /// Stock-footage search across cluster providers (Pexels primary,
     /// Pond5 fallback).
@@ -466,6 +518,114 @@ fn main() -> ExitCode {
         Cmd::Continuity { op } => run_continuity(op),
         Cmd::Transitions { op } => run_transitions(op),
         Cmd::Shot { op } => run_shot(op),
+        Cmd::Dialogue { op } => run_dialogue(op),
+    }
+}
+
+fn run_dialogue(op: DialogueOp) -> ExitCode {
+    use gamut::backends::elevenlabs::{ElevenLabsClient, ElevenLabsTtsAdapter};
+    use gamut::backends::tts::{TtsRequest, VoiceIdTtsBackend};
+    use gamut::backends::{BackendError, RunMode};
+    match op {
+        DialogueOp::Tts {
+            text,
+            voice,
+            backend,
+            model,
+            stability,
+            similarity,
+            style,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        } => {
+            let req = TtsRequest {
+                text,
+                voice_id: voice,
+                model,
+                stability,
+                similarity_boost: similarity,
+                style,
+            };
+            let mode = if dry_run {
+                RunMode::DryRun
+            } else {
+                RunMode::Live {
+                    max_cost_usd: max_cost,
+                }
+            };
+
+            let outcome = match backend.as_str() {
+                "elevenlabs" => {
+                    let client = if dry_run {
+                        ElevenLabsClient::with_key("dry-run", &cache)
+                    } else {
+                        match ElevenLabsClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend elevenlabs: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!(
+                                        "set {name} or pass --dry-run to preview."
+                                    );
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = ElevenLabsTtsAdapter::new(client);
+                    adapter.synthesize(&req, mode)
+                }
+                other => {
+                    eprintln!("unknown --backend '{other}', want elevenlabs");
+                    return ExitCode::from(3);
+                }
+            };
+
+            match outcome {
+                Ok(outcome) => {
+                    // Copy the cached MP3 to `--out` if requested.
+                    if let Some(dest) = out.as_ref() {
+                        if outcome.response.audio_bytes > 0 {
+                            if let Err(e) =
+                                std::fs::copy(&outcome.response.audio_path, dest)
+                            {
+                                eprintln!(
+                                    "copy {} → {}: {e}",
+                                    outcome.response.audio_path.display(),
+                                    dest.display()
+                                );
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    let payload = serde_json::json!({
+                        "mode": outcome.mode,
+                        "provider": outcome.provider,
+                        "request_hash": outcome.request_hash,
+                        "cached": outcome.cached,
+                        "cost_estimate_usd": outcome.cost_estimate_usd,
+                        "result": outcome.response,
+                    });
+                    let formatted = if pretty {
+                        serde_json::to_string_pretty(&payload)
+                    } else {
+                        serde_json::to_string(&payload)
+                    };
+                    println!(
+                        "{}",
+                        formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("dialogue tts: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
     }
 }
 
