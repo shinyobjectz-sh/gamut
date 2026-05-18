@@ -150,6 +150,14 @@ pub struct Composition {
     pub fps: u32,
     /// Total composition length in frames.
     pub duration_frames: u32,
+    /// Aspect ratio for this composition. Informational at the moment —
+    /// drives the safe-area math in [`crate::aspect::safe_areas`] and
+    /// the future multi-aspect render (wb-lnhl). `width` / `height`
+    /// remain the source of truth for the actual pixel dimensions.
+    /// Absent in older `comp.json` files; defaults to `None` for
+    /// backwards compatibility (callers should treat that as 16:9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect: Option<crate::aspect::AspectRatio>,
     /// Scenes laid out on the timeline.
     pub scenes: Vec<SceneSpec>,
     /// Audio cues laid out on the timeline.
@@ -563,6 +571,7 @@ mod tests {
                     start_frame: 10, duration_frames: 10, motion: vec![], transition_in: None, video_bg: None,
                 },
             ],
+            aspect: None,
             audio_cues: vec![],
         };
         assert_eq!(active_scene(&comp, 0), Some(0));
@@ -580,6 +589,7 @@ mod tests {
                 html_path: PathBuf::from("a.html"),
                 start_frame: 5, duration_frames: 10, motion: vec![], transition_in: None, video_bg: None,
             }],
+            aspect: None,
             audio_cues: vec![],
         };
         let err = render_composition(
@@ -617,6 +627,7 @@ mod tests {
                     start_frame: 3, duration_frames: 3, motion: vec![], transition_in: None, video_bg: None,
                 },
             ],
+            aspect: None,
             audio_cues: vec![],
         };
         let out = tmp.join("out.mp4");
@@ -624,5 +635,38 @@ mod tests {
         assert_eq!(stats.video_frames, 6);
         assert!(stats.mp4_bytes > 100);
         assert_eq!(stats.audio_samples_per_channel, 0);
+    }
+
+    #[test]
+    fn composition_aspect_round_trips_through_serde() {
+        use crate::aspect::AspectRatio;
+
+        let comp = Composition {
+            width: 720,
+            height: 1280,
+            fps: 30,
+            duration_frames: 30,
+            aspect: Some(AspectRatio::Vertical9x16),
+            scenes: vec![],
+            audio_cues: vec![],
+        };
+        let json = serde_json::to_string(&comp).unwrap();
+        assert!(json.contains("\"aspect\":\"9:16\""));
+        let back: Composition = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.aspect, Some(AspectRatio::Vertical9x16));
+
+        // Omitting `aspect` in the JSON is fine — `#[serde(default)]`
+        // keeps older comp.json files compatible.
+        let legacy = r#"{
+            "width": 1280, "height": 720, "fps": 30, "duration_frames": 1,
+            "scenes": []
+        }"#;
+        let comp: Composition = serde_json::from_str(legacy).unwrap();
+        assert_eq!(comp.aspect, None);
+
+        // Skipped on serialization when None — no aspect field leaks
+        // into freshly-written comp.json files that don't set one.
+        let json = serde_json::to_string(&comp).unwrap();
+        assert!(!json.contains("aspect"));
     }
 }

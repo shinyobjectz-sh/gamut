@@ -365,6 +365,7 @@ mod tests {
                 motion: vec![],
                 transition_in: None, video_bg: None,
             }],
+            aspect: None,
             audio_cues: vec![],
         }
     }

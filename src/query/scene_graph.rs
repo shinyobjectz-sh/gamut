@@ -336,6 +336,7 @@ mod tests {
             fps: 30,
             duration_frames: 30,
             scenes: vec![scene],
+            aspect: None,
             audio_cues: vec![],
         };
         (comp, dir.to_path_buf())

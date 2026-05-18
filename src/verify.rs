@@ -250,6 +250,7 @@ mod tests {
                 html_path: PathBuf::from("nonexistent.html"),
                 start_frame: 0, duration_frames: 30, motion: vec![], transition_in: None, video_bg: None,
             }],
+            aspect: None,
             audio_cues: vec![],
         };
         let findings = verify_serial(&comp, Path::new("/tmp"), false);
@@ -277,6 +278,7 @@ mod tests {
                 transition_in: None,
                 video_bg: None,
             }],
+            aspect: None,
             audio_cues: vec![],
         };
         let findings = verify_serial(&comp, &tmp, false);
@@ -304,6 +306,7 @@ mod tests {
                 transition_in: None,
                 video_bg: None,
             }],
+            aspect: None,
             audio_cues: vec![],
         };
         let findings = verify_serial(&comp, &tmp, false);
@@ -321,6 +324,7 @@ mod tests {
                 html_path: PathBuf::from("a.html"),
                 start_frame: 5, duration_frames: 10, motion: vec![], transition_in: None, video_bg: None,
             }],
+            aspect: None,
             audio_cues: vec![],
         };
         let findings = verify_serial(&comp, &tmp, false);
