@@ -316,9 +316,17 @@ enum StoryboardOp {
         /// Target FPS for the eventual render. Default 30.
         #[arg(long, default_value_t = 30)]
         fps: u32,
-        /// Output resolution as `WxH`. Default `1920x1080`.
+        /// Output resolution as `WxH`. Default `1920x1080`. Ignored
+        /// when `--aspect` is set — the aspect derives a 720-pixel
+        /// short edge (1280x720, 720x1280, 720x720, …).
         #[arg(long, default_value = "1920x1080")]
         resolution: String,
+        /// Aspect ratio (`16:9`, `9:16`, `1:1`, `4:5`, `21:9`). When
+        /// set, overrides `--resolution` with the aspect's default
+        /// dimensions. Unset means "follow `--resolution` literally"
+        /// for backwards compatibility.
+        #[arg(long)]
+        aspect: Option<String>,
         /// Pretty-print the emitted JSON.
         #[arg(long)]
         pretty: bool,
@@ -2084,6 +2092,7 @@ fn run_storyboard(op: StoryboardOp) -> ExitCode {
             velocity,
             fps,
             resolution,
+            aspect,
             pretty,
             out,
             onsets,
@@ -2113,12 +2122,26 @@ fn run_storyboard(op: StoryboardOp) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let res = match parse_resolution(&resolution) {
-                Some(r) => r,
-                None => {
-                    eprintln!("invalid --resolution '{resolution}', want WxH");
-                    return ExitCode::from(3);
-                }
+            let res = match aspect.as_deref() {
+                Some(a) => match gamut::aspect::AspectRatio::parse(a) {
+                    Some(ar) => {
+                        let (w, h) = ar.dimensions(720);
+                        [w, h]
+                    }
+                    None => {
+                        eprintln!(
+                            "invalid --aspect '{a}', want one of 16:9|9:16|1:1|4:5|21:9"
+                        );
+                        return ExitCode::from(3);
+                    }
+                },
+                None => match parse_resolution(&resolution) {
+                    Some(r) => r,
+                    None => {
+                        eprintln!("invalid --resolution '{resolution}', want WxH");
+                        return ExitCode::from(3);
+                    }
+                },
             };
             let onset_times: Option<Vec<f32>> = match (&onsets, no_snap) {
                 (Some(path), false) => {
