@@ -190,6 +190,20 @@ enum Cmd {
         #[command(subcommand)]
         op: StoryboardOp,
     },
+    /// Per-cut continuity analysis: 180°-rule + motion-vector continuity
+    /// + shot-type rhythm + scale-jump detection. Emits a structured
+    /// report per cut.
+    Continuity {
+        #[command(subcommand)]
+        op: ContinuityOp,
+    },
+    /// Transition tools — classify Fountain transitions against a
+    /// velocity profile, filling in durations, whip-pan directions, and
+    /// J/L-cut lead/trail times.
+    Transitions {
+        #[command(subcommand)]
+        op: TransitionsOp,
+    },
 }
 
 #[derive(Subcommand)]
@@ -294,6 +308,36 @@ enum StoryboardOp {
     },
 }
 
+#[derive(Subcommand)]
+enum ContinuityOp {
+    /// Analyze a storyboard's cuts for grammar violations.
+    Check {
+        /// Path to the storyboard JSON.
+        storyboard: PathBuf,
+        /// Emit the full report as JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TransitionsOp {
+    /// Classify transitions from a screenplay + velocity profile.
+    Classify {
+        /// Path to the Fountain source file.
+        screenplay: PathBuf,
+        /// Path to the velocity profile JSON.
+        #[arg(long)]
+        velocity: PathBuf,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+        /// Optional output path. Without it, JSON goes to stdout.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.cpu {
@@ -370,6 +414,141 @@ fn main() -> ExitCode {
         }
         Cmd::Velocity { op } => run_velocity(op),
         Cmd::Storyboard { op } => run_storyboard(op),
+        Cmd::Continuity { op } => run_continuity(op),
+        Cmd::Transitions { op } => run_transitions(op),
+    }
+}
+
+fn run_continuity(op: ContinuityOp) -> ExitCode {
+    use gamut::grammar::{check_continuity, CutSeverity};
+    match op {
+        ContinuityOp::Check { storyboard, json } => {
+            let src = match std::fs::read_to_string(&storyboard) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("read {}: {e}", storyboard.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let sb: gamut::storyboard::Storyboard = match serde_json::from_str(&src) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("parse {}: {e}", storyboard.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let report = check_continuity(&sb);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                for f in &report.findings {
+                    let prefix = match f.level {
+                        CutSeverity::Error => "ERROR",
+                        CutSeverity::Warning => "WARN ",
+                        CutSeverity::Info => "INFO ",
+                    };
+                    println!(
+                        "{prefix}  [cut {} · {} → {}] {:?}: {}",
+                        f.cut_index, f.from_shot, f.into_shot, f.rule, f.message
+                    );
+                }
+                println!();
+                if report.ok && report.warnings == 0 {
+                    println!(
+                        "✓ continuity clean across {} cut(s)",
+                        report.cuts_examined
+                    );
+                } else if report.ok {
+                    println!(
+                        "◐ {} warning(s) across {} cut(s)",
+                        report.warnings, report.cuts_examined
+                    );
+                } else {
+                    println!(
+                        "✗ {} error(s), {} warning(s) across {} cut(s)",
+                        report.errors, report.warnings, report.cuts_examined
+                    );
+                }
+            }
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
+fn run_transitions(op: TransitionsOp) -> ExitCode {
+    use gamut::grammar::classify_transitions;
+    match op {
+        TransitionsOp::Classify {
+            screenplay,
+            velocity,
+            pretty,
+            out,
+        } => {
+            let src = match std::fs::read_to_string(&screenplay) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("read {}: {e}", screenplay.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let s = match fountain::parse(&src) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("parse {}: {e}", screenplay.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let v: gamut::velocity::VelocityProfile = match std::fs::read_to_string(&velocity)
+                .map_err(|e| format!("read {}: {e}", velocity.display()))
+                .and_then(|s| serde_json::from_str(&s).map_err(|e| format!("parse velocity: {e}")))
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let classification = classify_transitions(
+                &s,
+                &v,
+                screenplay.display().to_string(),
+                velocity.display().to_string(),
+            );
+            let json = if pretty {
+                serde_json::to_string_pretty(&classification)
+            } else {
+                serde_json::to_string(&classification)
+            };
+            match (json, out) {
+                (Ok(j), Some(p)) => {
+                    if let Err(e) = std::fs::write(&p, j) {
+                        eprintln!("write {}: {e}", p.display());
+                        return ExitCode::from(2);
+                    }
+                    eprintln!(
+                        "wrote {} — {} transition(s) classified",
+                        p.display(),
+                        classification.transitions.len()
+                    );
+                    ExitCode::SUCCESS
+                }
+                (Ok(j), None) => {
+                    println!("{j}");
+                    ExitCode::SUCCESS
+                }
+                (Err(e), _) => {
+                    eprintln!("serialize: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
     }
 }
 
