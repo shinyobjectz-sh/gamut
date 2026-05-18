@@ -204,6 +204,14 @@ enum Cmd {
         #[command(subcommand)]
         op: TransitionsOp,
     },
+    /// Shot-generation backends — stock search, img2vid, txt2vid,
+    /// ControlNet (per Phase 5 of the screenplay-to-MP4 epic). All
+    /// adapters share `--dry-run` and `--max-cost` flags so the agent
+    /// can preview spend before committing.
+    Shot {
+        #[command(subcommand)]
+        op: ShotOp,
+    },
 }
 
 #[derive(Subcommand)]
@@ -338,6 +346,47 @@ enum TransitionsOp {
     },
 }
 
+#[derive(Subcommand)]
+enum ShotOp {
+    /// Stock-footage search across cluster providers (Pexels primary,
+    /// Pond5 fallback).
+    Search {
+        /// Search query.
+        query: String,
+        /// Backend identifier (`pexels` or `pond5`). Default `pexels`.
+        #[arg(long, default_value = "pexels")]
+        backend: String,
+        /// Filter by orientation.
+        #[arg(long, value_name = "landscape|portrait|square")]
+        orientation: Option<String>,
+        /// Minimum clip duration in seconds.
+        #[arg(long, value_name = "SECS")]
+        min_duration: Option<u32>,
+        /// Maximum clip duration in seconds.
+        #[arg(long, value_name = "SECS")]
+        max_duration: Option<u32>,
+        /// Items per page (clamped to provider's max).
+        #[arg(long, default_value_t = 15)]
+        per_page: u32,
+        /// 1-based page index.
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend permitted. Default 0.0 — refuses any paid
+        /// request. Pexels is free; this only matters for paid clusters.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root. Manifests + (future) downloaded assets land here.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.cpu {
@@ -416,7 +465,119 @@ fn main() -> ExitCode {
         Cmd::Storyboard { op } => run_storyboard(op),
         Cmd::Continuity { op } => run_continuity(op),
         Cmd::Transitions { op } => run_transitions(op),
+        Cmd::Shot { op } => run_shot(op),
     }
+}
+
+fn run_shot(op: ShotOp) -> ExitCode {
+    use gamut::backends::pexels::PexelsAdapter;
+    use gamut::backends::pond5::Pond5Adapter;
+    use gamut::backends::stock::{Orientation, StockSearchBackend, StockSearchRequest};
+    use gamut::backends::{BackendError, RunMode};
+    match op {
+        ShotOp::Search {
+            query,
+            backend,
+            orientation,
+            min_duration,
+            max_duration,
+            per_page,
+            page,
+            dry_run,
+            max_cost,
+            cache,
+            pretty,
+        } => {
+            let orient = match orientation.as_deref() {
+                None => None,
+                Some("landscape") => Some(Orientation::Landscape),
+                Some("portrait") => Some(Orientation::Portrait),
+                Some("square") => Some(Orientation::Square),
+                Some(other) => {
+                    eprintln!("invalid --orientation '{other}', want landscape|portrait|square");
+                    return ExitCode::from(3);
+                }
+            };
+            let req = StockSearchRequest {
+                query,
+                orientation: orient,
+                min_duration_secs: min_duration,
+                max_duration_secs: max_duration,
+                per_page,
+                page,
+            };
+            let mode = if dry_run {
+                RunMode::DryRun
+            } else {
+                RunMode::Live {
+                    max_cost_usd: max_cost,
+                }
+            };
+
+            let outcome = match backend.as_str() {
+                "pexels" => {
+                    let adapter = if dry_run {
+                        // Dry-run doesn't need a real key.
+                        PexelsAdapter::with_key("dry-run", &cache)
+                    } else {
+                        match PexelsAdapter::from_env(&cache) {
+                            Ok(a) => a,
+                            Err(e) => {
+                                eprintln!("backend pexels: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    serialize_search(adapter.search(&req, mode))
+                }
+                "pond5" => {
+                    let adapter = Pond5Adapter::default();
+                    serialize_search(adapter.search(&req, mode))
+                }
+                other => {
+                    eprintln!("unknown --backend '{other}', want pexels|pond5");
+                    return ExitCode::from(3);
+                }
+            };
+
+            match outcome {
+                Ok(json) => {
+                    let formatted = if pretty {
+                        serde_json::to_string_pretty(&json)
+                    } else {
+                        serde_json::to_string(&json)
+                    };
+                    println!("{}", formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#)));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("shot search: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+    }
+}
+
+fn serialize_search(
+    result: Result<
+        gamut::backends::BackendCallOutcome<gamut::backends::stock::StockSearchResult>,
+        gamut::backends::BackendError,
+    >,
+) -> Result<serde_json::Value, gamut::backends::BackendError> {
+    result.map(|outcome| {
+        serde_json::json!({
+            "mode": outcome.mode,
+            "provider": outcome.provider,
+            "request_hash": outcome.request_hash,
+            "cached": outcome.cached,
+            "cost_estimate_usd": outcome.cost_estimate_usd,
+            "result": outcome.response,
+        })
+    })
 }
 
 fn run_continuity(op: ContinuityOp) -> ExitCode {

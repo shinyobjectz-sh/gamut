@@ -103,8 +103,14 @@ clap = { version = "4", features = ["derive"] }
 
 # Small, fast non-cryptographic hash for FrameSnapshot's `semantic_id` field
 # (stable cross-run node addressing — xxhash64 of role + accessible name +
-# tag-path-from-root).
+# tag-path-from-root). Also used by `backends::cache` for content-addressed
+# request hashing.
 twox-hash = "1"
+
+# Blocking HTTP client for the external-backend adapters in `backends/`
+# (Phase 2/3/5/6 of the screenplay-to-MP4 epic). Pure Rust, rustls by
+# default, no tokio.
+ureq = { version = "2", features = ["json", "tls"] }
 
 [[bin]]
 name = "gamut"

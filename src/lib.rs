@@ -29,6 +29,7 @@
 #![deny(missing_docs)]
 
 pub mod audio;
+pub mod backends;
 pub mod grammar;
 pub mod motion;
 pub mod query;
