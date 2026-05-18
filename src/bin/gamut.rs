@@ -967,6 +967,13 @@ fn run_image(op: ImageOp) -> ExitCode {
             out,
             pretty,
         } => {
+            let image = match image_arg_to_url(&image) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("image isolate: {e}");
+                    return ExitCode::from(2);
+                }
+            };
             let req = SegmentByTextRequest::new(image, prompt);
             let mode = if dry_run {
                 RunMode::DryRun
@@ -1042,6 +1049,13 @@ fn run_image(op: ImageOp) -> ExitCode {
             out,
             pretty,
         } => {
+            let image = match image_arg_to_url(&image) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("image bg-remove: {e}");
+                    return ExitCode::from(2);
+                }
+            };
             let req = BgRemoveRequest::new(image);
             let mode = if dry_run {
                 RunMode::DryRun
@@ -1355,6 +1369,13 @@ fn run_shot(op: ShotOp) -> ExitCode {
             pretty,
         } => {
             use gamut::backends::video::{Img2VidGenBackend, Img2VidRequest};
+            let image = match image_arg_to_url(&image) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("shot img2vid: {e}");
+                    return ExitCode::from(2);
+                }
+            };
             let req = Img2VidRequest {
                 image,
                 prompt,
@@ -2712,5 +2733,112 @@ fn run_verify(comp_path: PathBuf, deep: bool) -> ExitCode {
     } else {
         println!("✗ {} error(s), {} warning(s)", errors, warnings);
         ExitCode::from(1)
+    }
+}
+
+/// Normalize an "image argument" into something Fal can consume.
+///
+/// - `http://` or `https://` URLs pass through unchanged.
+/// - `data:` URLs pass through unchanged.
+/// - Anything else is treated as a local file path: read the bytes,
+///   detect the format via magic bytes, base64-encode, return a
+///   `data:image/<format>;base64,<encoded>` URL.
+///
+/// This exists because subagents pass `--image <path>` and we don't
+/// want them to bump into OS `ARG_MAX` (~1MB on macOS) by encoding to
+/// base64 themselves. The adapters stay URL-agnostic; the CLI layer
+/// does the path → data: URL conversion before any backend sees it.
+fn image_arg_to_url(arg: &str) -> Result<String, String> {
+    use gamut::backends::util::{base64_encode, ext_to_mime, sniff_image_ext};
+
+    if arg.is_empty() {
+        return Err("image argument is empty".into());
+    }
+    if arg.starts_with("http://") || arg.starts_with("https://") || arg.starts_with("data:") {
+        return Ok(arg.to_string());
+    }
+
+    let path = std::path::Path::new(arg);
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("read image file {}: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("image file {} is empty", path.display()));
+    }
+    let ext = sniff_image_ext(&bytes);
+    let mime = ext_to_mime(ext);
+    let encoded = base64_encode(&bytes);
+    Ok(format!("data:{mime};base64,{encoded}"))
+}
+
+#[cfg(test)]
+mod image_arg_tests {
+    use super::image_arg_to_url;
+    use std::io::Write;
+
+    #[test]
+    fn https_url_passes_through() {
+        let url = "https://example.com/cat.jpg";
+        assert_eq!(image_arg_to_url(url).unwrap(), url);
+    }
+
+    #[test]
+    fn http_url_passes_through() {
+        let url = "http://example.com/cat.jpg";
+        assert_eq!(image_arg_to_url(url).unwrap(), url);
+    }
+
+    #[test]
+    fn data_url_passes_through() {
+        let url = "data:image/png;base64,iVBORw0KGgo=";
+        assert_eq!(image_arg_to_url(url).unwrap(), url);
+    }
+
+    #[test]
+    fn local_png_becomes_data_url() {
+        let dir = std::env::temp_dir().join("gamut-image-arg-png");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.png");
+        let png_magic: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(png_magic).unwrap();
+        drop(f);
+        let url = image_arg_to_url(path.to_str().unwrap()).unwrap();
+        assert!(
+            url.starts_with("data:image/png;base64,"),
+            "expected png data URL, got {}",
+            &url[..url.len().min(64)]
+        );
+    }
+
+    #[test]
+    fn local_jpeg_becomes_data_url() {
+        let dir = std::env::temp_dir().join("gamut-image-arg-jpg");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.jpg");
+        let jpeg_magic: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00";
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(jpeg_magic).unwrap();
+        drop(f);
+        let url = image_arg_to_url(path.to_str().unwrap()).unwrap();
+        assert!(
+            url.starts_with("data:image/jpeg;base64,"),
+            "expected jpeg data URL, got {}",
+            &url[..url.len().min(64)]
+        );
+    }
+
+    #[test]
+    fn missing_file_errors_clearly() {
+        let err = image_arg_to_url("/nonexistent/path/to/image-xyz123.png").unwrap_err();
+        assert!(
+            err.contains("read image file"),
+            "error should mention the file: {err}"
+        );
+    }
+
+    #[test]
+    fn empty_arg_errors_clearly() {
+        let err = image_arg_to_url("").unwrap_err();
+        assert!(err.contains("empty"), "error should mention empty: {err}");
     }
 }
