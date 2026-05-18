@@ -12,10 +12,12 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod attributes;
 pub mod hero_panels;
 pub mod plan;
 pub mod verify;
 
+pub use attributes::{ShotAttributes, ValidationError};
 pub use hero_panels::{
     build_manifest, compose_prompt, pick_hero_shots, shot_prompt_fragment, split_composite,
     PanelEntry, PanelLayout, PanelManifest, SplitError,
@@ -149,6 +151,13 @@ pub struct Shot {
     /// support image-conditioned generation (Kling O1, future Veo 3.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_shot_id: Option<String>,
+    /// L-Storyboard structured attributes (arXiv 2505.12237). When
+    /// `Some`, `shot_prompt_fragment` calls `attributes.to_prompt()`
+    /// instead of the legacy `Generation`-payload + shot-type-label
+    /// assembly. `None` keeps the legacy path so existing storyboard
+    /// JSON keeps working unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<ShotAttributes>,
 }
 
 /// Shot-type vocabulary. Matches industry convention.
@@ -409,6 +418,7 @@ mod tests {
                     ExpectedCheck::OnAllowedSide,
                 ],
                 prev_shot_id: None,
+                attributes: None,
             }],
         };
 
@@ -458,8 +468,62 @@ mod tests {
         }"#;
         let shot: Shot = serde_json::from_str(body).unwrap();
         assert!(shot.prev_shot_id.is_none());
+        assert!(shot.attributes.is_none());
         let json = serde_json::to_string(&shot).unwrap();
         assert!(!json.contains("prev_shot_id"));
+        assert!(!json.contains("attributes"));
+    }
+
+    #[test]
+    fn legacy_shot_json_without_attributes_still_parses() {
+        let body = r#"{
+            "id": "shot-0-0",
+            "shot_index": 0,
+            "scene_index": 0,
+            "screenplay_element_index": 0,
+            "start_secs": 0.0,
+            "duration_secs": 3.0,
+            "shot_type": "ws",
+            "camera_movement": "static",
+            "camera_side": "center",
+            "subject": "ALICE",
+            "generation": {"kind": "txt2_vid", "prompt": "a wide shot", "backend": "veo"}
+        }"#;
+        let shot: Shot = serde_json::from_str(body).unwrap();
+        assert!(shot.attributes.is_none());
+    }
+
+    #[test]
+    fn shot_with_attributes_round_trips() {
+        let attrs = ShotAttributes {
+            subject: "the product".into(),
+            action: "rotates slowly".into(),
+            scene: "on a black turntable".into(),
+            camera: "MS 100mm macro, eye level".into(),
+            lens: "shallow DoF, sharp falloff".into(),
+            lighting: "key right, soft fill, rim from behind".into(),
+            style: "luxury product, glossy".into(),
+        };
+        let body = serde_json::json!({
+            "id": "shot-0-0",
+            "shot_index": 0,
+            "scene_index": 0,
+            "screenplay_element_index": 0,
+            "start_secs": 0.0,
+            "duration_secs": 3.0,
+            "shot_type": "ms",
+            "camera_movement": "static",
+            "camera_side": "center",
+            "subject": "product",
+            "generation": {"kind": "txt2_vid", "prompt": "p", "backend": "veo"},
+            "attributes": attrs,
+        });
+        let shot: Shot = serde_json::from_value(body).unwrap();
+        assert_eq!(shot.attributes.as_ref().unwrap(), &attrs);
+        let json = serde_json::to_string(&shot).unwrap();
+        assert!(json.contains("\"attributes\""));
+        let back: Shot = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.attributes.unwrap(), attrs);
     }
 
     #[test]

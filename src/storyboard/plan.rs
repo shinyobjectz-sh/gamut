@@ -164,6 +164,7 @@ pub fn plan_from_screenplay_with_onsets(
                     // when an action_line gets attached.
                     expected_checks: vec![],
                     prev_shot_id: None,
+                    attributes: None,
                 };
                 t += duration;
                 shots.push(shot);
@@ -206,6 +207,7 @@ pub fn plan_from_screenplay_with_onsets(
                         audio_ref: None,
                         expected_checks: vec![],
                         prev_shot_id: None,
+                        attributes: None,
                     };
                     t += duration;
                     shots.push(shot);
@@ -281,6 +283,7 @@ pub fn plan_from_screenplay_with_onsets(
                         selector: format!("#{}", character.to_ascii_lowercase()),
                     }],
                     prev_shot_id: None,
+                    attributes: None,
                 };
                 t += duration;
                 shots.push(shot);

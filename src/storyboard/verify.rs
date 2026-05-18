@@ -459,6 +459,7 @@ mod tests {
             audio_ref: None,
             expected_checks: vec![],
             prev_shot_id: None,
+            attributes: None,
         }
     }
 

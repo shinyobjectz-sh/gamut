@@ -166,11 +166,19 @@ pub fn pick_hero_shots(storyboard: &Storyboard, max_panels: usize) -> Vec<&Shot>
 }
 
 /// Build the per-shot prompt fragment used inside the composite call
-/// and stored on the panel manifest. The Generation variant's payload
-/// is the richest source: Img2Vid carries `motion_prompt`, Txt2Vid
-/// carries `prompt`, Controlnet carries `prompt`. StockSearch and
-/// Native shots fall back to subject + shot-type vocabulary.
+/// and stored on the panel manifest.
+///
+/// When `shot.attributes` is `Some`, the L-Storyboard assembly path
+/// wins — `ShotAttributes::to_prompt()` carries enough structure that
+/// appending the shot-type label would duplicate the `camera` slot.
+/// Otherwise the legacy path runs: Img2Vid carries `motion_prompt`,
+/// Txt2Vid + Controlnet carry `prompt`, StockSearch carries `query`,
+/// Native falls back to subject — all suffixed with the shot-type
+/// vocabulary.
 pub fn shot_prompt_fragment(shot: &Shot) -> String {
+    if let Some(attrs) = &shot.attributes {
+        return attrs.to_prompt();
+    }
     let from_generation = match &shot.generation {
         Generation::Txt2Vid { prompt, .. } => Some(prompt.clone()),
         Generation::Img2Vid { motion_prompt, .. } => Some(motion_prompt.clone()),
@@ -330,6 +338,7 @@ mod tests {
             audio_ref: None,
             expected_checks: vec![],
             prev_shot_id: None,
+            attributes: None,
         }
     }
 
