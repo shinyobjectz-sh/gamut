@@ -38,6 +38,7 @@ pub mod image;
 pub mod music;
 pub mod pexels;
 pub mod pond5;
+pub mod roboflow;
 pub mod stock;
 pub mod tts;
 pub mod util;

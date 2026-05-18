@@ -666,8 +666,10 @@ enum ImageOp {
         /// 0.85+; drift falls to 0.60-0.75).
         #[arg(long, default_value_t = 0.85)]
         threshold: f32,
-        /// Backend identifier. Currently `fal-clip-similarity`.
-        #[arg(long, default_value = "fal-clip-similarity")]
+        /// Backend identifier. `roboflow-clip` (live, ViT-L/14, ~$0.001/check)
+        /// or `fal-clip-similarity` (stub — returns Unimplemented in live mode
+        /// until Fal publishes a CLIP endpoint).
+        #[arg(long, default_value = "roboflow-clip")]
         backend: String,
         /// Emit the request spec without hitting the API.
         #[arg(long)]
@@ -1173,8 +1175,9 @@ where
 fn run_image(op: ImageOp) -> ExitCode {
     use gamut::backends::fal::{
         FalBirefnetAdapter, FalClient, FalClipSimilarityAdapter, FalEvfSamAdapter,
-        FalSeedreamEditAdapter, FalVisionVerifyAdapter,
+        FalSeedreamEditAdapter, FalVisionVerifyAdapter, RoboflowClient,
     };
+    use gamut::backends::roboflow::RoboflowClipAdapter;
     use gamut::backends::image::{
         compose, BgRemoveBackend, BgRemoveRequest, IdentityCheckRequest,
         IdentitySimilarityBackend, RefConditionedImgGenBackend, RefConditionedImgRequest,
@@ -1471,8 +1474,28 @@ fn run_image(op: ImageOp) -> ExitCode {
                     let adapter = FalClipSimilarityAdapter::new(client);
                     adapter.check(&req, threshold, mode)
                 }
+                "roboflow-clip" => {
+                    let client = if dry_run {
+                        RoboflowClient::with_key("dry-run", &cache)
+                    } else {
+                        match RoboflowClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend roboflow-clip: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = RoboflowClipAdapter::new(client);
+                    adapter.check(&req, threshold, mode)
+                }
                 other => {
-                    eprintln!("unknown --backend '{other}', want fal-clip-similarity");
+                    eprintln!(
+                        "unknown --backend '{other}', want roboflow-clip|fal-clip-similarity"
+                    );
                     return ExitCode::from(3);
                 }
             };
