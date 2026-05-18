@@ -808,13 +808,17 @@ enum ImageOp {
         #[arg(long, default_value_t = 1)]
         variants: u32,
         /// Variant selection policy. `max-vlm` (default) grades each
-        /// variant with `verify-shot`; `first` / `cheapest` / `user`
+        /// variant with `verify-shot`; `pairwise-tournament` runs a
+        /// VISTA-style single-elimination bracket with multi-dim VLM
+        /// critique (~$0.01 per pair); `first` / `cheapest` / `user`
         /// for debug + interactive flows.
         #[arg(long, default_value = "max-vlm")]
         select: String,
         /// Comma-separated VLM verification criteria for `--select
-        /// max-vlm`. When empty, a sensible default set is used
-        /// (subject identity, no baked text, no extra limbs, in focus).
+        /// max-vlm` (also used as brief context for
+        /// `pairwise-tournament`). When empty, a sensible default set
+        /// is used (subject identity, no baked text, no extra limbs,
+        /// in focus).
         #[arg(long, value_delimiter = ',')]
         criteria: Vec<String>,
         /// Aggregate USD ceiling across all N variants. When set,
@@ -6327,16 +6331,18 @@ struct SceneStillVariantArgs {
 
 fn run_scene_still_variants(a: SceneStillVariantArgs) -> ExitCode {
     use gamut::backends::fal::{
-        FalClient, FalNanoBananaProEditAdapter, FalSeedreamEditAdapter, FalVisionVerifyAdapter,
+        FalClient, FalNanoBananaProEditAdapter, FalPairwiseCompareAdapter,
+        FalSeedreamEditAdapter, FalVisionVerifyAdapter,
     };
     use gamut::backends::image::{
-        RefConditionedImgGenBackend, RefConditionedImgRequest, VisionVerifyBackend,
-        VisionVerifyRequest,
+        PairwiseCompareBackend, PairwiseCompareRequest, RefConditionedImgGenBackend,
+        RefConditionedImgRequest, VisionVerifyBackend, VisionVerifyRequest,
     };
     use gamut::backends::{BackendError, RunMode};
     use gamut::variants::{
-        check_aggregate_cost, default_criteria, enumerate_seeds, estimate_line, select_winner,
-        CostGate, SelectPolicy, VariantManifest, VariantRecord,
+        check_aggregate_cost, default_criteria, enumerate_seeds, estimate_line,
+        pairwise_estimate_line, run_pairwise_bracket, select_winner, BracketRound, CostGate,
+        PairJudgments, SelectPolicy, VariantManifest, VariantRecord,
     };
 
     let SceneStillVariantArgs {
@@ -6420,8 +6426,23 @@ fn run_scene_still_variants(a: SceneStillVariantArgs) -> ExitCode {
         }
     };
 
-    eprintln!("{}", estimate_line(variants, per_call_cost));
-    match check_aggregate_cost(per_call_cost, variants, max_variants_cost) {
+    // Pairwise judging adds (N-1) × $0.01 calls on top of gen cost.
+    let per_judge_usd = if matches!(policy, SelectPolicy::PairwiseTournament) {
+        gamut::backends::fal::pairwise_compare::PRICE_PER_CALL_USD
+    } else {
+        0.0
+    };
+    if matches!(policy, SelectPolicy::PairwiseTournament) {
+        eprintln!(
+            "{}",
+            pairwise_estimate_line(variants, per_call_cost, per_judge_usd)
+        );
+    } else {
+        eprintln!("{}", estimate_line(variants, per_call_cost));
+    }
+    let aggregate_per_variant =
+        per_call_cost + per_judge_usd * (variants.saturating_sub(1) as f32) / (variants.max(1) as f32);
+    match check_aggregate_cost(aggregate_per_variant, variants, max_variants_cost) {
         CostGate::Block {
             estimated_usd,
             ceiling_usd,
@@ -6552,8 +6573,105 @@ fn run_scene_still_variants(a: SceneStillVariantArgs) -> ExitCode {
         }
     }
 
-    let winner = select_winner(policy, &records);
-    let winner_reason = format_winner_reason(policy, winner, &records);
+    // Pairwise tournament: run the bracket, override winner, accumulate cost.
+    let mut bracket_history: Vec<BracketRound> = Vec::new();
+    let mut pairwise_winner: Option<u32> = None;
+    if matches!(policy, SelectPolicy::PairwiseTournament) {
+        let pair_adapter = if dry_run {
+            Some(FalPairwiseCompareAdapter::new(FalClient::with_key(
+                "dry-run", &cache,
+            )))
+        } else {
+            client_factory().ok().map(FalPairwiseCompareAdapter::new)
+        };
+        if let Some(pair_adapter) = pair_adapter {
+            // Build the competitor list from successful records that
+            // have a usable image_url. The bracket runner expects them
+            // in seed order — which records already is.
+            let competitors: Vec<(u32, u64, String)> = records
+                .iter()
+                .filter_map(|r| {
+                    let resp = r.response.as_ref()?;
+                    let url = image_arg_to_url(&resp.image_path.to_string_lossy()).ok()?;
+                    Some((r.index, r.seed, url))
+                })
+                .collect();
+            let comp_pairs: Vec<(u32, u64)> =
+                competitors.iter().map(|(i, s, _)| (*i, *s)).collect();
+            let lookup: std::collections::HashMap<u32, String> = competitors
+                .iter()
+                .map(|(i, _, u)| (*i, u.clone()))
+                .collect();
+            let brief_excerpt = if criteria_resolved.is_empty() {
+                "see shot prompt".to_string()
+            } else {
+                criteria_resolved.join("; ")
+            };
+            let shot_prompt = req.prompt.clone();
+            let pair_mode = if dry_run {
+                RunMode::DryRun
+            } else {
+                RunMode::Live { max_cost_usd: 0.05 }
+            };
+            let mut pair_cost_accum = 0.0f32;
+            let bracket = run_pairwise_bracket(
+                &comp_pairs,
+                |ai, _aseed, bi, _bseed| -> Result<PairJudgments, String> {
+                    let aurl = lookup.get(&ai).ok_or_else(|| {
+                        format!("variant {ai} missing image_url for pairwise compare")
+                    })?;
+                    let burl = lookup.get(&bi).ok_or_else(|| {
+                        format!("variant {bi} missing image_url for pairwise compare")
+                    })?;
+                    let preq = PairwiseCompareRequest::new(
+                        aurl.clone(),
+                        burl.clone(),
+                        brief_excerpt.clone(),
+                        shot_prompt.clone(),
+                    );
+                    let out = pair_adapter
+                        .compare(&preq, pair_mode)
+                        .map_err(|e| format!("pairwise compare {ai} vs {bi}: {e}"))?;
+                    pair_cost_accum += out.cost_estimate_usd;
+                    Ok(PairJudgments {
+                        subject_fidelity: verdict_from_str(&out.response.subject_fidelity),
+                        composition: verdict_from_str(&out.response.composition),
+                        lighting_color: verdict_from_str(&out.response.lighting_color),
+                        production: verdict_from_str(&out.response.production),
+                        rationale: out.response.rationale,
+                    })
+                },
+            );
+            match bracket {
+                Ok((champ, history)) => {
+                    pairwise_winner = champ;
+                    bracket_history = history;
+                    total_cost += pair_cost_accum;
+                }
+                Err(e) => {
+                    eprintln!("pairwise tournament failed: {e} (falling back to first-success)");
+                }
+            }
+        } else {
+            eprintln!("pairwise-tournament requested but pairwise client init failed");
+        }
+    }
+
+    let winner = if matches!(policy, SelectPolicy::PairwiseTournament) {
+        pairwise_winner.or_else(|| {
+            records
+                .iter()
+                .find(|r| r.is_success())
+                .map(|r| r.index)
+        })
+    } else {
+        select_winner(policy, &records)
+    };
+    let winner_reason = if matches!(policy, SelectPolicy::PairwiseTournament) {
+        format_pairwise_winner_reason(winner, &bracket_history, &records)
+    } else {
+        format_winner_reason(policy, winner, &records)
+    };
 
     if let (Some(idx), Some(dest)) = (winner, out.as_ref()) {
         if let Some(r) = records.get(idx as usize) {
@@ -6580,6 +6698,7 @@ fn run_scene_still_variants(a: SceneStillVariantArgs) -> ExitCode {
         variants: records,
         winner,
         winner_reason,
+        bracket: bracket_history,
     };
     let formatted = if pretty {
         serde_json::to_string_pretty(&manifest)
@@ -6772,8 +6891,19 @@ fn run_shot_still_variants(a: ShotStillVariantArgs) -> ExitCode {
             }
         }
     }
-    let winner = select_winner(policy, &records);
-    let winner_reason = format_winner_reason(policy, winner, &records);
+    let bracket_history: Vec<gamut::variants::BracketRound> = Vec::new();
+    if matches!(policy, SelectPolicy::PairwiseTournament) {
+        eprintln!(
+            "pairwise-tournament not wired for shot-still; falling back to first-success"
+        );
+    }
+    let winner_policy = if matches!(policy, SelectPolicy::PairwiseTournament) {
+        SelectPolicy::First
+    } else {
+        policy
+    };
+    let winner = select_winner(winner_policy, &records);
+    let winner_reason = format_winner_reason(winner_policy, winner, &records);
     if let (Some(idx), Some(dest)) = (winner, out.as_ref()) {
         if let Some(r) = records.get(idx as usize) {
             if let Some(resp) = &r.response {
@@ -6798,6 +6928,7 @@ fn run_shot_still_variants(a: ShotStillVariantArgs) -> ExitCode {
         variants: records,
         winner,
         winner_reason,
+        bracket: bracket_history,
     };
     let formatted = if pretty {
         serde_json::to_string_pretty(&manifest)
@@ -6812,6 +6943,39 @@ fn run_shot_still_variants(a: ShotStillVariantArgs) -> ExitCode {
         ExitCode::from(2)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// Map a `"A"` / `"B"` / `"tie"` string into `PairVerdict`. Unknown
+/// strings fall back to `Tie` so the bracket runner stays moving — the
+/// upstream pairwise adapter already rejects truly unknown verdicts.
+fn verdict_from_str(s: &str) -> gamut::variants::PairVerdict {
+    match s.trim().to_ascii_uppercase().as_str() {
+        "A" => gamut::variants::PairVerdict::A,
+        "B" => gamut::variants::PairVerdict::B,
+        _ => gamut::variants::PairVerdict::Tie,
+    }
+}
+
+fn format_pairwise_winner_reason<R>(
+    winner: Option<u32>,
+    bracket: &[gamut::variants::BracketRound],
+    records: &[gamut::variants::VariantRecord<R>],
+) -> String {
+    if records.iter().all(|r| !r.is_success()) {
+        return "no variant succeeded".into();
+    }
+    let Some(idx) = winner else {
+        return "pairwise tournament produced no champion".into();
+    };
+    let rounds = bracket.len();
+    let ties = bracket.iter().filter(|r| r.seed_tiebreak).count();
+    if ties == 0 {
+        format!("pairwise-tournament ({rounds} pairs) → variant {idx}")
+    } else {
+        format!(
+            "pairwise-tournament ({rounds} pairs, {ties} seed-tiebreak) → variant {idx}"
+        )
     }
 }
 
@@ -6977,8 +7141,19 @@ fn run_txt2vid_variants(a: Txt2VidVariantArgs) -> ExitCode {
             }
         }
     }
-    let winner = select_winner(policy, &records);
-    let winner_reason = format_winner_reason(policy, winner, &records);
+    let bracket_history: Vec<gamut::variants::BracketRound> = Vec::new();
+    if matches!(policy, SelectPolicy::PairwiseTournament) {
+        eprintln!(
+            "pairwise-tournament not wired for video variants; falling back to first-success"
+        );
+    }
+    let video_policy = if matches!(policy, SelectPolicy::PairwiseTournament) {
+        SelectPolicy::First
+    } else {
+        policy
+    };
+    let winner = select_winner(video_policy, &records);
+    let winner_reason = format_winner_reason(video_policy, winner, &records);
     if let (Some(idx), Some(dest)) = (winner, out.as_ref()) {
         if let Some(r) = records.get(idx as usize) {
             if let Some(resp) = &r.response {
@@ -7003,6 +7178,7 @@ fn run_txt2vid_variants(a: Txt2VidVariantArgs) -> ExitCode {
         variants: records,
         winner,
         winner_reason,
+        bracket: bracket_history,
     };
     let formatted = if pretty {
         serde_json::to_string_pretty(&manifest)
@@ -7179,8 +7355,19 @@ fn run_img2vid_variants(a: Img2VidVariantArgs) -> ExitCode {
             }
         }
     }
-    let winner = select_winner(policy, &records);
-    let winner_reason = format_winner_reason(policy, winner, &records);
+    let bracket_history: Vec<gamut::variants::BracketRound> = Vec::new();
+    if matches!(policy, SelectPolicy::PairwiseTournament) {
+        eprintln!(
+            "pairwise-tournament not wired for video variants; falling back to first-success"
+        );
+    }
+    let video_policy = if matches!(policy, SelectPolicy::PairwiseTournament) {
+        SelectPolicy::First
+    } else {
+        policy
+    };
+    let winner = select_winner(video_policy, &records);
+    let winner_reason = format_winner_reason(video_policy, winner, &records);
     if let (Some(idx), Some(dest)) = (winner, out.as_ref()) {
         if let Some(r) = records.get(idx as usize) {
             if let Some(resp) = &r.response {
@@ -7205,6 +7392,7 @@ fn run_img2vid_variants(a: Img2VidVariantArgs) -> ExitCode {
         variants: records,
         winner,
         winner_reason,
+        bracket: bracket_history,
     };
     let formatted = if pretty {
         serde_json::to_string_pretty(&manifest)

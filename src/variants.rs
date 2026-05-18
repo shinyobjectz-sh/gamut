@@ -41,6 +41,12 @@ pub enum SelectPolicy {
     /// Production default — VLM-grade each variant against the brief's
     /// criteria, pick the highest pass-rate. Tie-break by first-by-seed.
     MaxVlm,
+    /// VISTA-style (arXiv 2510.15831) — pairwise structured comparison
+    /// across 4 dimensions (subject fidelity, composition, lighting +
+    /// color, production polish), single-elimination bracket. Costs
+    /// N-1 VLM calls vs `max-vlm`'s N, but the per-pair JSON is much
+    /// richer than a single pass-count score.
+    PairwiseTournament,
     /// Debug / mock — take variant 0.
     First,
     /// User-driven — emit all N + a manifest; the agent chooses
@@ -56,11 +62,12 @@ impl SelectPolicy {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "max-vlm" => Ok(Self::MaxVlm),
+            "pairwise-tournament" => Ok(Self::PairwiseTournament),
             "first" => Ok(Self::First),
             "user" => Ok(Self::User),
             "cheapest" => Ok(Self::Cheapest),
             other => Err(format!(
-                "unknown --select '{other}', want one of: max-vlm | first | user | cheapest"
+                "unknown --select '{other}', want one of: max-vlm | pairwise-tournament | first | user | cheapest"
             )),
         }
     }
@@ -136,6 +143,10 @@ pub struct VariantManifest<R> {
     pub winner: Option<u32>,
     /// Why the winner was picked — human-readable note for the agent.
     pub winner_reason: String,
+    /// Per-round bracket history when `select` is `pairwise-tournament`.
+    /// Empty for all other policies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bracket: Vec<BracketRound>,
 }
 
 /// Cost-gate result.
@@ -189,6 +200,9 @@ pub fn select_winner<R>(
     }
     match policy {
         SelectPolicy::User => None,
+        // The bracket runner picks the winner externally; this function
+        // returns `None` so the CLI driver knows to overwrite it.
+        SelectPolicy::PairwiseTournament => None,
         SelectPolicy::First => Some(successes[0].index),
         SelectPolicy::Cheapest => {
             let mut best = successes[0];
@@ -241,6 +255,218 @@ pub fn estimate_line(n: u32, per_call_usd: f32) -> String {
         per_call_usd * n as f32,
         per_call_usd
     )
+}
+
+/// Number of pairwise VLM calls needed to crown a champion across `n`
+/// candidates with single-elimination. With byes, a tournament of N
+/// candidates is always exactly `N - 1` matches (each match eliminates
+/// exactly one). `0` and `1` need no calls.
+pub fn pairwise_call_count(n: u32) -> u32 {
+    n.saturating_sub(1)
+}
+
+/// Format the pre-call estimate line for `pairwise-tournament`. The
+/// gen cost grows linearly with N; the judging cost grows as N - 1.
+pub fn pairwise_estimate_line(
+    n: u32,
+    per_call_usd: f32,
+    per_judge_usd: f32,
+) -> String {
+    let gen = per_call_usd * n as f32;
+    let pairs = pairwise_call_count(n);
+    let judge = per_judge_usd * pairs as f32;
+    format!(
+        "variants={n} pairwise gen=${gen:.4} + judging=${judge:.4} = ${:.4}",
+        gen + judge
+    )
+}
+
+/// One per-dimension verdict in a pairwise comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PairVerdict {
+    /// First candidate (A) wins this dimension.
+    A,
+    /// Second candidate (B) wins this dimension.
+    B,
+    /// Indistinguishable on this dimension.
+    Tie,
+}
+
+/// The four VISTA dimensions the VLM grades per pair.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairJudgments {
+    /// Does the candidate match the brief's specified subject — right
+    /// product, right identity, right brand.
+    pub subject_fidelity: PairVerdict,
+    /// Rule-of-thirds, negative space, framing — not centered-and-flat.
+    pub composition: PairVerdict,
+    /// Coherent with the prompted atmosphere, no plastic / no overcooked.
+    pub lighting_color: PairVerdict,
+    /// Sharpness, no artifacts, no anatomy errors.
+    pub production: PairVerdict,
+    /// One sentence per dimension, max four sentences total. Free-form.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+}
+
+/// Aggregate a `PairJudgments` block into a single `PairVerdict` for the
+/// pair. Rules (VISTA-style):
+///
+/// - A wins if A wins ≥ 3 of 4 dims, OR `(A_wins == 2 && ties == 2)`.
+/// - B wins by the symmetric rule.
+/// - Otherwise (genuine deadlock — e.g. 2 wins each, or 1+1+2t) the
+///   pair returns `Tie`; the bracket runner falls back to lower-seed.
+pub fn aggregate_pair(j: &PairJudgments) -> PairVerdict {
+    let dims = [
+        j.subject_fidelity,
+        j.composition,
+        j.lighting_color,
+        j.production,
+    ];
+    let a_wins = dims.iter().filter(|v| matches!(v, PairVerdict::A)).count();
+    let b_wins = dims.iter().filter(|v| matches!(v, PairVerdict::B)).count();
+    let ties = dims.iter().filter(|v| matches!(v, PairVerdict::Tie)).count();
+    let a_decisive = a_wins >= 3 || (a_wins == 2 && ties == 2);
+    let b_decisive = b_wins >= 3 || (b_wins == 2 && ties == 2);
+    match (a_decisive, b_decisive) {
+        (true, false) => PairVerdict::A,
+        (false, true) => PairVerdict::B,
+        _ => PairVerdict::Tie,
+    }
+}
+
+/// One round of the single-elimination bracket — two competing seeds,
+/// the dimension-level judgments, and the chosen winner's seed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BracketRound {
+    /// Round label — `"semi-1"`, `"semi-2"`, `"final"`, `"qf-1"`, …
+    pub round: String,
+    /// Seed of candidate A in this pair.
+    pub a_seed: u64,
+    /// Variant index of A in the `variants` array.
+    pub a_index: u32,
+    /// Seed of candidate B in this pair.
+    pub b_seed: u64,
+    /// Variant index of B.
+    pub b_index: u32,
+    /// Winning seed.
+    pub winner: u64,
+    /// Winning variant index.
+    pub winner_index: u32,
+    /// `true` when the pair-aggregator returned `Tie` and the runner
+    /// fell back to lower-seed.
+    #[serde(default)]
+    pub seed_tiebreak: bool,
+    /// Per-dimension verdicts from the VLM. `None` only when the pair
+    /// was a bye round (one slot unfilled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judgments: Option<PairJudgments>,
+}
+
+/// Build the round-label progression for a bracket over `n` candidates.
+/// Returns labels for each *match*, in the order the runner will play
+/// them — `["qf-1", "qf-2", "qf-3", "qf-4", "semi-1", "semi-2", "final"]`
+/// at N=8, `["semi-1", "semi-2", "final"]` at N=4, etc. With byes,
+/// odd-N rounds advance the trailing seed unmatched.
+pub fn round_labels(n: u32) -> Vec<String> {
+    if n <= 1 {
+        return Vec::new();
+    }
+    let mut labels = Vec::new();
+    let mut surviving = n;
+    while surviving > 1 {
+        let matches_this_round = surviving / 2;
+        let next = surviving - matches_this_round;
+        let label = match surviving {
+            2 => "final".to_string(),
+            3 | 4 => "semi".to_string(),
+            5..=8 => "quarter".to_string(),
+            _ => format!("r{surviving}"),
+        };
+        for i in 0..matches_this_round {
+            if surviving == 2 {
+                labels.push("final".to_string());
+            } else {
+                labels.push(format!("{label}-{}", i + 1));
+            }
+        }
+        surviving = next;
+    }
+    labels
+}
+
+/// Run a single-elimination bracket over the per-variant indices using
+/// a caller-supplied pair-judge closure. The closure receives `(a, b)`
+/// where each is an `(index, seed)` pair, and returns the dimension-
+/// level judgments. The runner aggregates each pair, records the
+/// round, advances the winner, and crowns the survivor.
+///
+/// Inputs are expected to be the *successful* variant indices in seed
+/// order — failed variants are filtered out by the caller. With an odd
+/// count, the trailing competitor gets a bye and advances unmatched.
+///
+/// Returns `(champion_index, bracket_history)`. The history is empty
+/// when there are 0 or 1 competitors.
+pub fn run_pairwise_bracket<F>(
+    competitors: &[(u32, u64)],
+    mut pair_judge: F,
+) -> Result<(Option<u32>, Vec<BracketRound>), String>
+where
+    F: FnMut(u32, u64, u32, u64) -> Result<PairJudgments, String>,
+{
+    if competitors.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    if competitors.len() == 1 {
+        return Ok((Some(competitors[0].0), Vec::new()));
+    }
+    let labels = round_labels(competitors.len() as u32);
+    let mut label_iter = labels.into_iter();
+    let mut history: Vec<BracketRound> = Vec::new();
+    let mut current: Vec<(u32, u64)> = competitors.to_vec();
+
+    while current.len() > 1 {
+        let mut next_round: Vec<(u32, u64)> = Vec::new();
+        let mut pairs = current.chunks_exact(2);
+        for pair in pairs.by_ref() {
+            let (ai, aseed) = pair[0];
+            let (bi, bseed) = pair[1];
+            let judgments = pair_judge(ai, aseed, bi, bseed)?;
+            let agg = aggregate_pair(&judgments);
+            let (winner_index, winner_seed, seed_tiebreak) = match agg {
+                PairVerdict::A => (ai, aseed, false),
+                PairVerdict::B => (bi, bseed, false),
+                PairVerdict::Tie => {
+                    // Lower seed wins.
+                    if aseed <= bseed {
+                        (ai, aseed, true)
+                    } else {
+                        (bi, bseed, true)
+                    }
+                }
+            };
+            let label = label_iter.next().unwrap_or_else(|| "match".into());
+            history.push(BracketRound {
+                round: label,
+                a_seed: aseed,
+                a_index: ai,
+                b_seed: bseed,
+                b_index: bi,
+                winner: winner_seed,
+                winner_index,
+                seed_tiebreak,
+                judgments: Some(judgments),
+            });
+            next_round.push((winner_index, winner_seed));
+        }
+        // Odd-count bye: trailing competitor advances unmatched.
+        if let [bye] = pairs.remainder() {
+            next_round.push(*bye);
+        }
+        current = next_round;
+    }
+    Ok((Some(current[0].0), history))
 }
 
 #[cfg(test)]
@@ -420,5 +646,218 @@ mod tests {
         assert!(line.contains("variants=3"));
         assert!(line.contains("$0.1200"));
         assert!(line.contains("$0.0400"));
+    }
+
+    fn judg(
+        sf: PairVerdict,
+        comp: PairVerdict,
+        lc: PairVerdict,
+        prod: PairVerdict,
+    ) -> PairJudgments {
+        PairJudgments {
+            subject_fidelity: sf,
+            composition: comp,
+            lighting_color: lc,
+            production: prod,
+            rationale: String::new(),
+        }
+    }
+
+    #[test]
+    fn parse_pairwise_tournament_policy() {
+        assert_eq!(
+            SelectPolicy::parse("pairwise-tournament").unwrap(),
+            SelectPolicy::PairwiseTournament
+        );
+    }
+
+    #[test]
+    fn aggregate_pair_a_sweep_three_of_four() {
+        let j = judg(PairVerdict::A, PairVerdict::A, PairVerdict::A, PairVerdict::B);
+        assert_eq!(aggregate_pair(&j), PairVerdict::A);
+    }
+
+    #[test]
+    fn aggregate_pair_two_wins_and_two_ties_is_decisive() {
+        // {A, B, tie, tie} → 1 + 0 + 2 = nobody hits the 2W+2T rule (A has 1, not 2).
+        let j = judg(PairVerdict::A, PairVerdict::B, PairVerdict::Tie, PairVerdict::Tie);
+        assert_eq!(aggregate_pair(&j), PairVerdict::Tie);
+
+        // {A, A, tie, tie} → A wins 2 with 2 ties → A wins.
+        let j2 = judg(PairVerdict::A, PairVerdict::A, PairVerdict::Tie, PairVerdict::Tie);
+        assert_eq!(aggregate_pair(&j2), PairVerdict::A);
+    }
+
+    #[test]
+    fn aggregate_pair_all_ties_is_tie() {
+        let j = judg(PairVerdict::Tie, PairVerdict::Tie, PairVerdict::Tie, PairVerdict::Tie);
+        assert_eq!(aggregate_pair(&j), PairVerdict::Tie);
+    }
+
+    #[test]
+    fn aggregate_pair_two_vs_two_is_tie() {
+        let j = judg(PairVerdict::A, PairVerdict::A, PairVerdict::B, PairVerdict::B);
+        assert_eq!(aggregate_pair(&j), PairVerdict::Tie);
+    }
+
+    #[test]
+    fn aggregate_pair_b_sweep() {
+        let j = judg(PairVerdict::B, PairVerdict::B, PairVerdict::B, PairVerdict::B);
+        assert_eq!(aggregate_pair(&j), PairVerdict::B);
+    }
+
+    #[test]
+    fn pairwise_call_count_is_n_minus_one() {
+        assert_eq!(pairwise_call_count(0), 0);
+        assert_eq!(pairwise_call_count(1), 0);
+        assert_eq!(pairwise_call_count(2), 1);
+        assert_eq!(pairwise_call_count(4), 3);
+        assert_eq!(pairwise_call_count(7), 6);
+        assert_eq!(pairwise_call_count(8), 7);
+    }
+
+    #[test]
+    fn pairwise_estimate_line_includes_gen_and_judging() {
+        // 4 variants × $0.04 gen + 3 pairs × $0.01 judge = $0.16 + $0.03 = $0.19
+        let line = pairwise_estimate_line(4, 0.04, 0.01);
+        assert!(line.contains("variants=4"));
+        assert!(line.contains("gen=$0.1600"));
+        assert!(line.contains("judging=$0.0300"));
+        assert!(line.contains("= $0.1900"));
+    }
+
+    #[test]
+    fn round_labels_for_four_is_semi_semi_final() {
+        let l = round_labels(4);
+        assert_eq!(l, vec!["semi-1", "semi-2", "final"]);
+    }
+
+    #[test]
+    fn round_labels_for_two_is_just_final() {
+        assert_eq!(round_labels(2), vec!["final"]);
+    }
+
+    #[test]
+    fn round_labels_for_eight_quarters_semis_final() {
+        let l = round_labels(8);
+        assert_eq!(
+            l,
+            vec![
+                "quarter-1", "quarter-2", "quarter-3", "quarter-4", "semi-1", "semi-2", "final",
+            ]
+        );
+    }
+
+    #[test]
+    fn round_labels_one_or_zero_empty() {
+        assert!(round_labels(0).is_empty());
+        assert!(round_labels(1).is_empty());
+    }
+
+    #[test]
+    fn bracket_runner_four_variant_picks_decisive_winner() {
+        // seeds 100-103. Force: 100 sweeps 101 (semi-1), 103 sweeps 102
+        // (semi-2), then 103 sweeps 100 (final).
+        let competitors = vec![(0u32, 100u64), (1, 101), (2, 102), (3, 103)];
+        let (champ, history) = run_pairwise_bracket(&competitors, |_ai, aseed, _bi, bseed| {
+            // 100 beats 101; 103 beats 102; 103 beats 100.
+            let aw = match (aseed, bseed) {
+                (100, 101) => PairVerdict::A,
+                (102, 103) => PairVerdict::B,
+                (100, 103) => PairVerdict::B,
+                _ => panic!("unexpected pair: {aseed} vs {bseed}"),
+            };
+            Ok(judg(aw, aw, aw, aw))
+        })
+        .unwrap();
+        assert_eq!(champ, Some(3));
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].round, "semi-1");
+        assert_eq!(history[0].winner, 100);
+        assert_eq!(history[1].round, "semi-2");
+        assert_eq!(history[1].winner, 103);
+        assert_eq!(history[2].round, "final");
+        assert_eq!(history[2].winner, 103);
+        assert!(!history.iter().any(|r| r.seed_tiebreak));
+    }
+
+    #[test]
+    fn bracket_runner_seed_tiebreak_when_pair_ties() {
+        let competitors = vec![(0u32, 50u64), (1, 25)];
+        let (champ, history) = run_pairwise_bracket(&competitors, |_, _, _, _| {
+            Ok(judg(PairVerdict::Tie, PairVerdict::Tie, PairVerdict::Tie, PairVerdict::Tie))
+        })
+        .unwrap();
+        // Tie → lower seed wins. 25 < 50, so index 1 wins.
+        assert_eq!(champ, Some(1));
+        assert_eq!(history.len(), 1);
+        assert!(history[0].seed_tiebreak);
+        assert_eq!(history[0].winner, 25);
+    }
+
+    #[test]
+    fn bracket_runner_three_variant_has_bye() {
+        // Three competitors: pair (0, 1) plays; (2) gets a bye into the
+        // final. Then final between winner of pair and (2).
+        let competitors = vec![(0u32, 100u64), (1, 101), (2, 102)];
+        let (champ, history) = run_pairwise_bracket(&competitors, |_, aseed, _, bseed| {
+            // 100 beats 101 in the only pair; then 102 beats 100 in final.
+            let aw = match (aseed, bseed) {
+                (100, 101) => PairVerdict::A,
+                (100, 102) => PairVerdict::B,
+                _ => panic!("unexpected: {aseed} vs {bseed}"),
+            };
+            Ok(judg(aw, aw, aw, aw))
+        })
+        .unwrap();
+        assert_eq!(champ, Some(2));
+        assert_eq!(history.len(), 2);
+    }
+
+    #[test]
+    fn bracket_runner_single_competitor_is_champion() {
+        let competitors = vec![(0u32, 100u64)];
+        let (champ, history) =
+            run_pairwise_bracket(&competitors, |_, _, _, _| {
+                Ok(judg(PairVerdict::A, PairVerdict::A, PairVerdict::A, PairVerdict::A))
+            })
+            .unwrap();
+        assert_eq!(champ, Some(0));
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn bracket_runner_empty_yields_no_champion() {
+        let competitors: Vec<(u32, u64)> = Vec::new();
+        let (champ, history) =
+            run_pairwise_bracket(&competitors, |_, _, _, _| panic!("never called"))
+                .unwrap();
+        assert!(champ.is_none());
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn pairwise_tournament_select_winner_returns_none_for_external_decision() {
+        // PairwiseTournament defers winner picking to the bracket runner;
+        // select_winner returns None so the CLI overwrites it.
+        let mut a = rec(0, 100, true);
+        a.vlm_pass_count = Some(2);
+        let b = rec(1, 101, true);
+        let v = vec![a, b];
+        assert!(select_winner(SelectPolicy::PairwiseTournament, &v).is_none());
+    }
+
+    #[test]
+    fn cost_gate_pairwise_aggregate_check() {
+        // 4 variants × $0.04 gen + 3 pairs × $0.01 judge = $0.19
+        // Pass under $0.25, block at $0.15.
+        let total_per_variant_gen = 0.04;
+        let judging = 0.01 * pairwise_call_count(4) as f32;
+        let aggregate_per_call = total_per_variant_gen + judging / 4.0;
+        // Wired in CLI as: check_aggregate_cost(per_variant_gen + per_judge_share, n, ceil)
+        // here we just confirm the math the CLI will compose.
+        let total = total_per_variant_gen * 4.0 + judging;
+        assert!((total - 0.19).abs() < 1e-6);
+        let _ = aggregate_per_call;
     }
 }

@@ -37,6 +37,10 @@ pub const CLUSTER_IDENTITY_CHECK: &str = "image_identity_check";
 /// Cluster identifier for vision-verify (pre-render brief-match check).
 pub const CLUSTER_VISION_VERIFY: &str = "image_vision_verify";
 
+/// Cluster identifier for VISTA-style pairwise comparison — used in
+/// cache keys for the `pairwise-tournament` selection policy.
+pub const CLUSTER_PAIRWISE_COMPARE: &str = "image_pairwise_compare";
+
 /// Cluster identifier for OCR (baked-text detection).
 pub const CLUSTER_OCR: &str = "image_ocr";
 
@@ -876,6 +880,75 @@ pub trait LowDenoiseImg2ImgBackend {
         request: &LowDenoiseImg2ImgRequest,
         mode: RunMode,
     ) -> Result<BackendCallOutcome<ImageResult>, BackendError>;
+}
+
+/// One VISTA-style pairwise comparison request — the VLM grades two
+/// candidate stills against the brief across four dimensions and picks
+/// a winner per dimension. The pair-aggregator (`variants::aggregate_pair`)
+/// then turns the dim-level verdicts into a single pair verdict.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairwiseCompareRequest {
+    /// Image URL of candidate A (`https://…` or `data:` URL). Caller
+    /// routes local paths through `image_arg_to_url` first.
+    pub image_a_url: String,
+    /// Image URL of candidate B — same constraints.
+    pub image_b_url: String,
+    /// Excerpt from the brief that names the subject, the desired mood,
+    /// the audience. Kept short — the VLM doesn't need the whole brief.
+    pub brief_excerpt: String,
+    /// The specific shot's prompt — what this frame is supposed to show.
+    pub shot_prompt: String,
+}
+
+impl PairwiseCompareRequest {
+    /// Build from two image URLs + brief context + shot prompt.
+    pub fn new(
+        image_a_url: impl Into<String>,
+        image_b_url: impl Into<String>,
+        brief_excerpt: impl Into<String>,
+        shot_prompt: impl Into<String>,
+    ) -> Self {
+        Self {
+            image_a_url: image_a_url.into(),
+            image_b_url: image_b_url.into(),
+            brief_excerpt: brief_excerpt.into(),
+            shot_prompt: shot_prompt.into(),
+        }
+    }
+}
+
+/// VISTA pairwise call result — mirrors `variants::PairJudgments` but
+/// kept in the backends layer so adapters don't need to know about the
+/// variant orchestration module.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairwiseCompareResult {
+    /// Provider identifier (`fal-pairwise-compare`).
+    pub provider: String,
+    /// Verdict on subject fidelity — `"A"` | `"B"` | `"tie"`.
+    pub subject_fidelity: String,
+    /// Verdict on composition.
+    pub composition: String,
+    /// Verdict on lighting + color.
+    pub lighting_color: String,
+    /// Verdict on production polish.
+    pub production: String,
+    /// Free-form rationale (one sentence per dimension, max four).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+}
+
+/// Cluster trait shared by every pairwise-comparison adapter.
+pub trait PairwiseCompareBackend {
+    /// Provider name.
+    fn name(&self) -> &'static str;
+    /// Cost estimate for one pair comparison.
+    fn estimate_cost(&self, request: &PairwiseCompareRequest) -> CostEstimate;
+    /// Run the pair comparison. Returns the four per-dim verdicts.
+    fn compare(
+        &self,
+        request: &PairwiseCompareRequest,
+        mode: RunMode,
+    ) -> Result<BackendCallOutcome<PairwiseCompareResult>, BackendError>;
 }
 
 #[cfg(test)]
