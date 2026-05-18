@@ -716,6 +716,26 @@ enum ImageOp {
         /// Random seed.
         #[arg(long)]
         seed: Option<u64>,
+        /// Number of variants to roll per shot (1-8). Default 1. When
+        /// >1, runs N gens in parallel with `seed = base + i` and picks
+        /// the winner per `--select`.
+        #[arg(long, default_value_t = 1)]
+        variants: u32,
+        /// Variant selection policy. `max-vlm` (default) grades each
+        /// variant with `verify-shot`; `first` / `cheapest` / `user`
+        /// for debug + interactive flows.
+        #[arg(long, default_value = "max-vlm")]
+        select: String,
+        /// Comma-separated VLM verification criteria for `--select
+        /// max-vlm`. When empty, a sensible default set is used
+        /// (subject identity, no baked text, no extra limbs, in focus).
+        #[arg(long, value_delimiter = ',')]
+        criteria: Vec<String>,
+        /// Aggregate USD ceiling across all N variants. When set,
+        /// blocks the call if `N × per-variant > ceiling`. Independent
+        /// of `--max-cost` (which still applies per call).
+        #[arg(long)]
+        max_variants_cost: Option<f32>,
         /// Emit the request spec without hitting the API.
         #[arg(long)]
         dry_run: bool,
@@ -941,6 +961,19 @@ enum ShotOp {
         /// Random seed for reproducibility.
         #[arg(long)]
         seed: Option<u64>,
+        /// Number of variants to roll (1-8). Default 1. Variant winner
+        /// for clips is picked by `--select first` or `cheapest`;
+        /// `max-vlm` falls back to `first` since clip-frame VLM grading
+        /// is not wired in this pass.
+        #[arg(long, default_value_t = 1)]
+        variants: u32,
+        /// Variant selection policy. `max-vlm` (clip → falls back to
+        /// `first`), `first`, `cheapest`, `user`.
+        #[arg(long, default_value = "max-vlm")]
+        select: String,
+        /// Aggregate USD ceiling across all N variants.
+        #[arg(long)]
+        max_variants_cost: Option<f32>,
         /// Emit the request spec without hitting the API.
         #[arg(long)]
         dry_run: bool,
@@ -1011,6 +1044,16 @@ enum ShotOp {
         /// Random seed.
         #[arg(long)]
         seed: Option<u64>,
+        /// Number of variants to roll (1-8). Default 1.
+        #[arg(long, default_value_t = 1)]
+        variants: u32,
+        /// Variant selection policy. `max-vlm` (clip → falls back to
+        /// `first`), `first`, `cheapest`, `user`.
+        #[arg(long, default_value = "max-vlm")]
+        select: String,
+        /// Aggregate USD ceiling across all N variants.
+        #[arg(long)]
+        max_variants_cost: Option<f32>,
         /// Emit the request spec without hitting the API.
         #[arg(long)]
         dry_run: bool,
@@ -1042,6 +1085,19 @@ enum ShotOp {
         /// Random seed.
         #[arg(long)]
         seed: Option<u64>,
+        /// Number of variants to roll (1-8). Default 1.
+        #[arg(long, default_value_t = 1)]
+        variants: u32,
+        /// Variant selection policy. `max-vlm` (default), `first`,
+        /// `cheapest`, `user`.
+        #[arg(long, default_value = "max-vlm")]
+        select: String,
+        /// Comma-separated VLM verification criteria for `max-vlm`.
+        #[arg(long, value_delimiter = ',')]
+        criteria: Vec<String>,
+        /// Aggregate USD ceiling across all N variants.
+        #[arg(long)]
+        max_variants_cost: Option<f32>,
         /// Emit the request spec without hitting the API.
         #[arg(long)]
         dry_run: bool,
@@ -1838,6 +1894,10 @@ fn run_image(op: ImageOp) -> ExitCode {
             backend,
             image_size,
             seed,
+            variants,
+            select,
+            criteria,
+            max_variants_cost,
             dry_run,
             max_cost,
             cache,
@@ -1877,9 +1937,6 @@ fn run_image(op: ImageOp) -> ExitCode {
             } else {
                 RunMode::Live { max_cost_usd: max_cost }
             };
-            // Aliases: short identifiers map to fal provider ids so users
-            // can pass `--backend seedream` or `--backend nano-banana-pro`
-            // alongside the fully qualified provider strings.
             let resolved_backend = match backend.as_str() {
                 "seedream" => "fal-seedream-v45-edit",
                 "nano-banana-pro" | "nbp" => "fal-nano-banana-pro-edit",
@@ -1901,6 +1958,31 @@ fn run_image(op: ImageOp) -> ExitCode {
                     resolved_backend
                 );
                 return ExitCode::from(3);
+            }
+            if variants == 0 || variants > gamut::variants::MAX_VARIANTS {
+                eprintln!(
+                    "--variants must be 1..={} (got {})",
+                    gamut::variants::MAX_VARIANTS,
+                    variants
+                );
+                return ExitCode::from(3);
+            }
+            if variants > 1 {
+                return run_scene_still_variants(
+                    SceneStillVariantArgs {
+                        req,
+                        resolved_backend: resolved_backend.to_string(),
+                        variants,
+                        select_raw: select,
+                        criteria,
+                        max_variants_cost,
+                        mode,
+                        cache,
+                        out,
+                        pretty,
+                        dry_run,
+                    },
+                );
             }
             let outcome = match resolved_backend {
                 "fal-seedream-v45-edit" => {
@@ -2654,6 +2736,9 @@ fn run_shot(op: ShotOp) -> ExitCode {
             negative,
             no_default_negatives,
             seed,
+            variants,
+            select,
+            max_variants_cost,
             dry_run,
             max_cost,
             cache,
@@ -2675,6 +2760,28 @@ fn run_shot(op: ShotOp) -> ExitCode {
                     max_cost_usd: max_cost,
                 }
             };
+            if variants == 0 || variants > gamut::variants::MAX_VARIANTS {
+                eprintln!(
+                    "--variants must be 1..={} (got {})",
+                    gamut::variants::MAX_VARIANTS,
+                    variants
+                );
+                return ExitCode::from(3);
+            }
+            if variants > 1 {
+                return run_txt2vid_variants(Txt2VidVariantArgs {
+                    req,
+                    backend,
+                    variants,
+                    select_raw: select,
+                    max_variants_cost,
+                    mode,
+                    cache,
+                    out,
+                    pretty,
+                    dry_run,
+                });
+            }
             let outcome = match backend.as_str() {
                 "fal-wan-t2v" => {
                     let client = if dry_run {
@@ -2751,6 +2858,9 @@ fn run_shot(op: ShotOp) -> ExitCode {
             negative,
             no_default_negatives,
             seed,
+            variants,
+            select,
+            max_variants_cost,
             dry_run,
             max_cost,
             cache,
@@ -2811,6 +2921,28 @@ fn run_shot(op: ShotOp) -> ExitCode {
             } else {
                 RunMode::Live { max_cost_usd: max_cost }
             };
+            if variants == 0 || variants > gamut::variants::MAX_VARIANTS {
+                eprintln!(
+                    "--variants must be 1..={} (got {})",
+                    gamut::variants::MAX_VARIANTS,
+                    variants
+                );
+                return ExitCode::from(3);
+            }
+            if variants > 1 {
+                return run_img2vid_variants(Img2VidVariantArgs {
+                    req,
+                    backend,
+                    variants,
+                    select_raw: select,
+                    max_variants_cost,
+                    mode,
+                    cache,
+                    out,
+                    pretty,
+                    dry_run,
+                });
+            }
             let outcome = match backend.as_str() {
                 "fal-wan-i2v" => {
                     let client = if dry_run {
@@ -2896,6 +3028,10 @@ fn run_shot(op: ShotOp) -> ExitCode {
             backend,
             image_size,
             seed,
+            variants,
+            select,
+            criteria,
+            max_variants_cost,
             dry_run,
             max_cost,
             cache,
@@ -2910,6 +3046,29 @@ fn run_shot(op: ShotOp) -> ExitCode {
             } else {
                 RunMode::Live { max_cost_usd: max_cost }
             };
+            if variants == 0 || variants > gamut::variants::MAX_VARIANTS {
+                eprintln!(
+                    "--variants must be 1..={} (got {})",
+                    gamut::variants::MAX_VARIANTS,
+                    variants
+                );
+                return ExitCode::from(3);
+            }
+            if variants > 1 {
+                return run_shot_still_variants(ShotStillVariantArgs {
+                    req,
+                    backend,
+                    variants,
+                    select_raw: select,
+                    criteria,
+                    max_variants_cost,
+                    mode,
+                    cache,
+                    out,
+                    pretty,
+                    dry_run,
+                });
+            }
             let outcome = match backend.as_str() {
                 "fal-flux-schnell" => {
                     let client = if dry_run {
@@ -5832,6 +5991,919 @@ fn image_arg_to_url(arg: &str) -> Result<String, String> {
     let mime = ext_to_mime(ext);
     let encoded = base64_encode(&bytes);
     Ok(format!("data:{mime};base64,{encoded}"))
+}
+
+/// Argument bundle for the SceneStill variant orchestrator. Keeps the
+/// handler block readable.
+struct SceneStillVariantArgs {
+    req: gamut::backends::image::RefConditionedImgRequest,
+    resolved_backend: String,
+    variants: u32,
+    select_raw: String,
+    criteria: Vec<String>,
+    max_variants_cost: Option<f32>,
+    mode: gamut::backends::RunMode,
+    cache: PathBuf,
+    out: Option<PathBuf>,
+    pretty: bool,
+    dry_run: bool,
+}
+
+fn run_scene_still_variants(a: SceneStillVariantArgs) -> ExitCode {
+    use gamut::backends::fal::{
+        FalClient, FalNanoBananaProEditAdapter, FalSeedreamEditAdapter, FalVisionVerifyAdapter,
+    };
+    use gamut::backends::image::{
+        RefConditionedImgGenBackend, RefConditionedImgRequest, VisionVerifyBackend,
+        VisionVerifyRequest,
+    };
+    use gamut::backends::{BackendError, RunMode};
+    use gamut::variants::{
+        check_aggregate_cost, default_criteria, enumerate_seeds, estimate_line, select_winner,
+        CostGate, SelectPolicy, VariantManifest, VariantRecord,
+    };
+
+    let SceneStillVariantArgs {
+        req,
+        resolved_backend,
+        variants,
+        select_raw,
+        criteria,
+        max_variants_cost,
+        mode,
+        cache,
+        out,
+        pretty,
+        dry_run,
+    } = a;
+
+    let policy = match SelectPolicy::parse(&select_raw) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let client_factory = || -> Result<FalClient, BackendError> {
+        if dry_run {
+            Ok(FalClient::with_key("dry-run", &cache))
+        } else {
+            FalClient::from_env(&cache)
+        }
+    };
+
+    // Build adapter + capture per-call cost up front; needed for the
+    // aggregate cost gate.
+    enum AdapterEnum {
+        Seedream(FalSeedreamEditAdapter),
+        Nbp(FalNanoBananaProEditAdapter),
+    }
+    let (adapter, provider, per_call_cost) = match resolved_backend.as_str() {
+        "fal-seedream-v45-edit" => {
+            let client = match client_factory() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("backend fal-seedream-v45-edit: {e}");
+                    if let BackendError::MissingCredential(name) = &e {
+                        eprintln!("set {name} or pass --dry-run to preview.");
+                    }
+                    return ExitCode::from(2);
+                }
+            };
+            let a = FalSeedreamEditAdapter::new(client);
+            let cost = a.estimate_cost(&req).cost_usd;
+            (
+                AdapterEnum::Seedream(a),
+                "fal-seedream-v45-edit".to_string(),
+                cost,
+            )
+        }
+        "fal-nano-banana-pro-edit" => {
+            let client = match client_factory() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("backend fal-nano-banana-pro-edit: {e}");
+                    if let BackendError::MissingCredential(name) = &e {
+                        eprintln!("set {name} or pass --dry-run to preview.");
+                    }
+                    return ExitCode::from(2);
+                }
+            };
+            let a = FalNanoBananaProEditAdapter::new(client);
+            let cost = a.estimate_cost(&req).cost_usd;
+            (
+                AdapterEnum::Nbp(a),
+                "fal-nano-banana-pro-edit".to_string(),
+                cost,
+            )
+        }
+        other => {
+            eprintln!("unknown --backend '{other}'");
+            return ExitCode::from(3);
+        }
+    };
+
+    eprintln!("{}", estimate_line(variants, per_call_cost));
+    match check_aggregate_cost(per_call_cost, variants, max_variants_cost) {
+        CostGate::Block {
+            estimated_usd,
+            ceiling_usd,
+        } => {
+            eprintln!(
+                "aggregate cost ${estimated_usd:.4} exceeds --max-variants-cost ${ceiling_usd:.4}"
+            );
+            return ExitCode::from(2);
+        }
+        CostGate::Pass { .. } => {}
+    }
+
+    let seeds = enumerate_seeds(req.seed, variants);
+    let adapter_ref = &adapter;
+    let req_ref = &req;
+
+    let outcomes: Vec<(u64, Result<_, BackendError>, u64)> = std::thread::scope(|s| {
+        let handles: Vec<_> = seeds
+            .iter()
+            .copied()
+            .map(|seed_value| {
+                s.spawn(move || {
+                    let mut per_req: RefConditionedImgRequest = req_ref.clone();
+                    per_req.seed = Some(seed_value);
+                    let start = std::time::Instant::now();
+                    let r = match adapter_ref {
+                        AdapterEnum::Seedream(a) => a.generate(&per_req, mode),
+                        AdapterEnum::Nbp(a) => a.generate(&per_req, mode),
+                    };
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    (seed_value, r, elapsed_ms)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let need_vlm = matches!(policy, SelectPolicy::MaxVlm) && !dry_run;
+    let criteria_resolved = if criteria.is_empty() {
+        default_criteria(None)
+    } else {
+        criteria
+    };
+    let verifier = if need_vlm {
+        match client_factory() {
+            Ok(c) => Some(FalVisionVerifyAdapter::new(c)),
+            Err(e) => {
+                eprintln!("max-vlm requested but VLM client init failed: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut records: Vec<VariantRecord<gamut::backends::image::ImageResult>> = Vec::new();
+    let mut succeeded = 0u32;
+    let mut total_cost = 0.0f32;
+    for (idx, (seed_value, result, elapsed_ms)) in outcomes.into_iter().enumerate() {
+        match result {
+            Ok(outcome) => {
+                succeeded += 1;
+                total_cost += outcome.cost_estimate_usd;
+                let mut rec = VariantRecord {
+                    index: idx as u32,
+                    seed: seed_value,
+                    response: Some(outcome.response.clone()),
+                    provider: Some(outcome.provider.clone()),
+                    request_hash: Some(outcome.request_hash.clone()),
+                    cached: outcome.cached,
+                    cost_estimate_usd: outcome.cost_estimate_usd,
+                    elapsed_ms,
+                    vlm_pass_count: None,
+                    vlm_total: None,
+                    error: None,
+                };
+                if let Some(v) = verifier.as_ref() {
+                    let img_url = match image_arg_to_url(
+                        &outcome.response.image_path.to_string_lossy(),
+                    ) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            eprintln!("variant {idx}: vlm-input: {e}");
+                            records.push(rec);
+                            continue;
+                        }
+                    };
+                    let vreq = VisionVerifyRequest::new(img_url, criteria_resolved.clone());
+                    match v.verify(&vreq, RunMode::Live { max_cost_usd: 0.05 }) {
+                        Ok(vo) => {
+                            let pass = vo
+                                .response
+                                .findings
+                                .iter()
+                                .filter(|f| {
+                                    matches!(
+                                        f.status,
+                                        gamut::backends::image::FindingStatus::Pass
+                                    )
+                                })
+                                .count() as u32;
+                            rec.vlm_pass_count = Some(pass);
+                            rec.vlm_total = Some(vo.response.findings.len() as u32);
+                            total_cost += vo.cost_estimate_usd;
+                        }
+                        Err(e) => {
+                            eprintln!("variant {idx}: vlm verify: {e}");
+                        }
+                    }
+                }
+                records.push(rec);
+            }
+            Err(e) => {
+                records.push(VariantRecord {
+                    index: idx as u32,
+                    seed: seed_value,
+                    response: None,
+                    provider: Some(provider.clone()),
+                    request_hash: None,
+                    cached: false,
+                    cost_estimate_usd: 0.0,
+                    elapsed_ms,
+                    vlm_pass_count: None,
+                    vlm_total: None,
+                    error: Some(e.to_string()),
+                });
+            }
+        }
+    }
+
+    let winner = select_winner(policy, &records);
+    let winner_reason = format_winner_reason(policy, winner, &records);
+
+    if let (Some(idx), Some(dest)) = (winner, out.as_ref()) {
+        if let Some(r) = records.get(idx as usize) {
+            if let Some(resp) = &r.response {
+                if resp.image_bytes > 0 {
+                    if let Err(e) = std::fs::copy(&resp.image_path, dest) {
+                        eprintln!(
+                            "copy {} → {}: {e}",
+                            resp.image_path.display(),
+                            dest.display()
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+        }
+    }
+
+    let manifest = VariantManifest {
+        select: policy,
+        requested: variants,
+        succeeded,
+        total_cost_usd: total_cost,
+        variants: records,
+        winner,
+        winner_reason,
+    };
+    let formatted = if pretty {
+        serde_json::to_string_pretty(&manifest)
+    } else {
+        serde_json::to_string(&manifest)
+    };
+    println!(
+        "{}",
+        formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+    );
+    if succeeded == 0 {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Argument bundle for the ShotOp::Still variant orchestrator.
+struct ShotStillVariantArgs {
+    req: gamut::backends::image::Txt2ImgRequest,
+    backend: String,
+    variants: u32,
+    select_raw: String,
+    criteria: Vec<String>,
+    max_variants_cost: Option<f32>,
+    mode: gamut::backends::RunMode,
+    cache: PathBuf,
+    out: Option<PathBuf>,
+    pretty: bool,
+    dry_run: bool,
+}
+
+fn run_shot_still_variants(a: ShotStillVariantArgs) -> ExitCode {
+    use gamut::backends::fal::{FalClient, FalFluxSchnellAdapter, FalVisionVerifyAdapter};
+    use gamut::backends::image::{
+        Txt2ImgBackend, Txt2ImgRequest, VisionVerifyBackend, VisionVerifyRequest,
+    };
+    use gamut::backends::{BackendError, RunMode};
+    use gamut::variants::{
+        check_aggregate_cost, default_criteria, enumerate_seeds, estimate_line, select_winner,
+        CostGate, SelectPolicy, VariantManifest, VariantRecord,
+    };
+
+    let ShotStillVariantArgs {
+        req,
+        backend,
+        variants,
+        select_raw,
+        criteria,
+        max_variants_cost,
+        mode,
+        cache,
+        out,
+        pretty,
+        dry_run,
+    } = a;
+
+    let policy = match SelectPolicy::parse(&select_raw) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(3);
+        }
+    };
+    if backend != "fal-flux-schnell" {
+        eprintln!("unknown --backend '{backend}', want fal-flux-schnell");
+        return ExitCode::from(3);
+    }
+    let client_factory = || -> Result<FalClient, BackendError> {
+        if dry_run {
+            Ok(FalClient::with_key("dry-run", &cache))
+        } else {
+            FalClient::from_env(&cache)
+        }
+    };
+    let adapter = match client_factory() {
+        Ok(c) => FalFluxSchnellAdapter::new(c),
+        Err(e) => {
+            eprintln!("backend fal-flux-schnell: {e}");
+            if let BackendError::MissingCredential(name) = &e {
+                eprintln!("set {name} or pass --dry-run to preview.");
+            }
+            return ExitCode::from(2);
+        }
+    };
+    let per_call_cost = adapter.estimate_cost(&req).cost_usd;
+    eprintln!("{}", estimate_line(variants, per_call_cost));
+    if let CostGate::Block {
+        estimated_usd,
+        ceiling_usd,
+    } = check_aggregate_cost(per_call_cost, variants, max_variants_cost)
+    {
+        eprintln!(
+            "aggregate cost ${estimated_usd:.4} exceeds --max-variants-cost ${ceiling_usd:.4}"
+        );
+        return ExitCode::from(2);
+    }
+    let seeds = enumerate_seeds(req.seed, variants);
+    let adapter_ref = &adapter;
+    let req_ref = &req;
+    let outcomes: Vec<(u64, Result<_, BackendError>, u64)> = std::thread::scope(|s| {
+        let handles: Vec<_> = seeds
+            .iter()
+            .copied()
+            .map(|seed_value| {
+                s.spawn(move || {
+                    let mut per_req: Txt2ImgRequest = req_ref.clone();
+                    per_req.seed = Some(seed_value);
+                    let start = std::time::Instant::now();
+                    let r = adapter_ref.generate(&per_req, mode);
+                    (seed_value, r, start.elapsed().as_millis() as u64)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let need_vlm = matches!(policy, SelectPolicy::MaxVlm) && !dry_run;
+    let criteria_resolved = if criteria.is_empty() {
+        default_criteria(None)
+    } else {
+        criteria
+    };
+    let verifier = if need_vlm {
+        client_factory().ok().map(FalVisionVerifyAdapter::new)
+    } else {
+        None
+    };
+
+    let mut records: Vec<VariantRecord<gamut::backends::image::ImageResult>> = Vec::new();
+    let mut succeeded = 0u32;
+    let mut total_cost = 0.0f32;
+    for (idx, (seed_value, result, elapsed_ms)) in outcomes.into_iter().enumerate() {
+        match result {
+            Ok(outcome) => {
+                succeeded += 1;
+                total_cost += outcome.cost_estimate_usd;
+                let mut rec = VariantRecord {
+                    index: idx as u32,
+                    seed: seed_value,
+                    response: Some(outcome.response.clone()),
+                    provider: Some(outcome.provider.clone()),
+                    request_hash: Some(outcome.request_hash.clone()),
+                    cached: outcome.cached,
+                    cost_estimate_usd: outcome.cost_estimate_usd,
+                    elapsed_ms,
+                    vlm_pass_count: None,
+                    vlm_total: None,
+                    error: None,
+                };
+                if let Some(v) = verifier.as_ref() {
+                    if let Ok(url) =
+                        image_arg_to_url(&outcome.response.image_path.to_string_lossy())
+                    {
+                        let vreq = VisionVerifyRequest::new(url, criteria_resolved.clone());
+                        if let Ok(vo) = v.verify(&vreq, RunMode::Live { max_cost_usd: 0.05 }) {
+                            let pass = vo
+                                .response
+                                .findings
+                                .iter()
+                                .filter(|f| {
+                                    matches!(
+                                        f.status,
+                                        gamut::backends::image::FindingStatus::Pass
+                                    )
+                                })
+                                .count() as u32;
+                            rec.vlm_pass_count = Some(pass);
+                            rec.vlm_total = Some(vo.response.findings.len() as u32);
+                            total_cost += vo.cost_estimate_usd;
+                        }
+                    }
+                }
+                records.push(rec);
+            }
+            Err(e) => {
+                records.push(VariantRecord {
+                    index: idx as u32,
+                    seed: seed_value,
+                    response: None,
+                    provider: Some("fal-flux-schnell".into()),
+                    request_hash: None,
+                    cached: false,
+                    cost_estimate_usd: 0.0,
+                    elapsed_ms,
+                    vlm_pass_count: None,
+                    vlm_total: None,
+                    error: Some(e.to_string()),
+                });
+            }
+        }
+    }
+    let winner = select_winner(policy, &records);
+    let winner_reason = format_winner_reason(policy, winner, &records);
+    if let (Some(idx), Some(dest)) = (winner, out.as_ref()) {
+        if let Some(r) = records.get(idx as usize) {
+            if let Some(resp) = &r.response {
+                if resp.image_bytes > 0 {
+                    if let Err(e) = std::fs::copy(&resp.image_path, dest) {
+                        eprintln!(
+                            "copy {} → {}: {e}",
+                            resp.image_path.display(),
+                            dest.display()
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+        }
+    }
+    let manifest = VariantManifest {
+        select: policy,
+        requested: variants,
+        succeeded,
+        total_cost_usd: total_cost,
+        variants: records,
+        winner,
+        winner_reason,
+    };
+    let formatted = if pretty {
+        serde_json::to_string_pretty(&manifest)
+    } else {
+        serde_json::to_string(&manifest)
+    };
+    println!(
+        "{}",
+        formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+    );
+    if succeeded == 0 {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn format_winner_reason<R>(
+    policy: gamut::variants::SelectPolicy,
+    winner: Option<u32>,
+    records: &[gamut::variants::VariantRecord<R>],
+) -> String {
+    use gamut::variants::SelectPolicy;
+    if records.iter().all(|r| !r.is_success()) {
+        return "no variant succeeded".into();
+    }
+    match (policy, winner) {
+        (SelectPolicy::User, _) => "user selection — caller picks from manifest".into(),
+        (SelectPolicy::First, Some(i)) => format!("first-success → variant {i}"),
+        (SelectPolicy::Cheapest, Some(i)) => format!("cheapest-elapsed → variant {i}"),
+        (SelectPolicy::MaxVlm, Some(i)) => {
+            let r = &records[i as usize];
+            let p = r.vlm_pass_count.unwrap_or(0);
+            let t = r.vlm_total.unwrap_or(0);
+            if t == 0 {
+                format!("max-vlm (no scores; fallback first-success) → variant {i}")
+            } else {
+                format!("max-vlm pass={p}/{t} → variant {i}")
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Argument bundle for the ShotOp::Txt2Vid variant orchestrator.
+struct Txt2VidVariantArgs {
+    req: gamut::backends::video::Txt2VidRequest,
+    backend: String,
+    variants: u32,
+    select_raw: String,
+    max_variants_cost: Option<f32>,
+    mode: gamut::backends::RunMode,
+    cache: PathBuf,
+    out: Option<PathBuf>,
+    pretty: bool,
+    dry_run: bool,
+}
+
+fn run_txt2vid_variants(a: Txt2VidVariantArgs) -> ExitCode {
+    use gamut::backends::fal::{FalClient, FalWanT2vAdapter};
+    use gamut::backends::video::{Txt2VidGenBackend, Txt2VidRequest};
+    use gamut::backends::BackendError;
+    use gamut::variants::{
+        check_aggregate_cost, enumerate_seeds, estimate_line, select_winner, CostGate,
+        SelectPolicy, VariantManifest, VariantRecord,
+    };
+
+    let Txt2VidVariantArgs {
+        req,
+        backend,
+        variants,
+        select_raw,
+        max_variants_cost,
+        mode,
+        cache,
+        out,
+        pretty,
+        dry_run,
+    } = a;
+    let mut policy = match SelectPolicy::parse(&select_raw) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(3);
+        }
+    };
+    if matches!(policy, SelectPolicy::MaxVlm) {
+        eprintln!("--select max-vlm not supported for clip variants yet — falling back to `first`");
+        policy = SelectPolicy::First;
+    }
+    if backend != "fal-wan-t2v" {
+        eprintln!("unknown --backend '{backend}', want fal-wan-t2v");
+        return ExitCode::from(3);
+    }
+    let client = if dry_run {
+        FalClient::with_key("dry-run", &cache)
+    } else {
+        match FalClient::from_env(&cache) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("backend fal-wan-t2v: {e}");
+                if let BackendError::MissingCredential(name) = &e {
+                    eprintln!("set {name} or pass --dry-run to preview.");
+                }
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let adapter = FalWanT2vAdapter::new(client);
+    let per_call_cost = adapter.estimate_cost(&req).cost_usd;
+    eprintln!("{}", estimate_line(variants, per_call_cost));
+    if let CostGate::Block {
+        estimated_usd,
+        ceiling_usd,
+    } = check_aggregate_cost(per_call_cost, variants, max_variants_cost)
+    {
+        eprintln!(
+            "aggregate cost ${estimated_usd:.4} exceeds --max-variants-cost ${ceiling_usd:.4}"
+        );
+        return ExitCode::from(2);
+    }
+    let seeds = enumerate_seeds(req.seed, variants);
+    let adapter_ref = &adapter;
+    let req_ref = &req;
+    let outcomes: Vec<(u64, Result<_, BackendError>, u64)> = std::thread::scope(|s| {
+        let handles: Vec<_> = seeds
+            .iter()
+            .copied()
+            .map(|seed_value| {
+                s.spawn(move || {
+                    let mut per_req: Txt2VidRequest = req_ref.clone();
+                    per_req.seed = Some(seed_value);
+                    let start = std::time::Instant::now();
+                    let r = adapter_ref.generate(&per_req, mode);
+                    (seed_value, r, start.elapsed().as_millis() as u64)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut records: Vec<VariantRecord<gamut::backends::video::VideoResult>> = Vec::new();
+    let mut succeeded = 0u32;
+    let mut total_cost = 0.0f32;
+    for (idx, (seed_value, result, elapsed_ms)) in outcomes.into_iter().enumerate() {
+        match result {
+            Ok(outcome) => {
+                succeeded += 1;
+                total_cost += outcome.cost_estimate_usd;
+                records.push(VariantRecord {
+                    index: idx as u32,
+                    seed: seed_value,
+                    response: Some(outcome.response),
+                    provider: Some(outcome.provider),
+                    request_hash: Some(outcome.request_hash),
+                    cached: outcome.cached,
+                    cost_estimate_usd: outcome.cost_estimate_usd,
+                    elapsed_ms,
+                    vlm_pass_count: None,
+                    vlm_total: None,
+                    error: None,
+                });
+            }
+            Err(e) => {
+                records.push(VariantRecord {
+                    index: idx as u32,
+                    seed: seed_value,
+                    response: None,
+                    provider: Some("fal-wan-t2v".into()),
+                    request_hash: None,
+                    cached: false,
+                    cost_estimate_usd: 0.0,
+                    elapsed_ms,
+                    vlm_pass_count: None,
+                    vlm_total: None,
+                    error: Some(e.to_string()),
+                });
+            }
+        }
+    }
+    let winner = select_winner(policy, &records);
+    let winner_reason = format_winner_reason(policy, winner, &records);
+    if let (Some(idx), Some(dest)) = (winner, out.as_ref()) {
+        if let Some(r) = records.get(idx as usize) {
+            if let Some(resp) = &r.response {
+                if resp.video_bytes > 0 {
+                    if let Err(e) = std::fs::copy(&resp.video_path, dest) {
+                        eprintln!(
+                            "copy {} → {}: {e}",
+                            resp.video_path.display(),
+                            dest.display()
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+        }
+    }
+    let manifest = VariantManifest {
+        select: policy,
+        requested: variants,
+        succeeded,
+        total_cost_usd: total_cost,
+        variants: records,
+        winner,
+        winner_reason,
+    };
+    let formatted = if pretty {
+        serde_json::to_string_pretty(&manifest)
+    } else {
+        serde_json::to_string(&manifest)
+    };
+    println!(
+        "{}",
+        formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+    );
+    if succeeded == 0 {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Argument bundle for the ShotOp::Img2Vid variant orchestrator.
+struct Img2VidVariantArgs {
+    req: gamut::backends::video::Img2VidRequest,
+    backend: String,
+    variants: u32,
+    select_raw: String,
+    max_variants_cost: Option<f32>,
+    mode: gamut::backends::RunMode,
+    cache: PathBuf,
+    out: Option<PathBuf>,
+    pretty: bool,
+    dry_run: bool,
+}
+
+fn run_img2vid_variants(a: Img2VidVariantArgs) -> ExitCode {
+    use gamut::backends::fal::{FalClient, FalKlingO1Adapter, FalWanI2vAdapter};
+    use gamut::backends::video::{Img2VidGenBackend, Img2VidRequest};
+    use gamut::backends::BackendError;
+    use gamut::variants::{
+        check_aggregate_cost, enumerate_seeds, estimate_line, select_winner, CostGate,
+        SelectPolicy, VariantManifest, VariantRecord,
+    };
+
+    let Img2VidVariantArgs {
+        req,
+        backend,
+        variants,
+        select_raw,
+        max_variants_cost,
+        mode,
+        cache,
+        out,
+        pretty,
+        dry_run,
+    } = a;
+    let mut policy = match SelectPolicy::parse(&select_raw) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(3);
+        }
+    };
+    if matches!(policy, SelectPolicy::MaxVlm) {
+        eprintln!("--select max-vlm not supported for clip variants yet — falling back to `first`");
+        policy = SelectPolicy::First;
+    }
+    enum AdapterEnum {
+        Wan(FalWanI2vAdapter),
+        Kling(FalKlingO1Adapter),
+    }
+    let client_factory = || -> Result<FalClient, BackendError> {
+        if dry_run {
+            Ok(FalClient::with_key("dry-run", &cache))
+        } else {
+            FalClient::from_env(&cache)
+        }
+    };
+    let (adapter, per_call_cost, provider) = match backend.as_str() {
+        "fal-wan-i2v" => {
+            let c = match client_factory() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("backend fal-wan-i2v: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let a = FalWanI2vAdapter::new(c);
+            let cost = a.estimate_cost(&req).cost_usd;
+            (AdapterEnum::Wan(a), cost, "fal-wan-i2v".to_string())
+        }
+        "fal-kling-o1" => {
+            let c = match client_factory() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("backend fal-kling-o1: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let a = FalKlingO1Adapter::new(c);
+            let cost = a.estimate_cost(&req).cost_usd;
+            (AdapterEnum::Kling(a), cost, "fal-kling-o1".to_string())
+        }
+        other => {
+            eprintln!("unknown --backend '{other}', want fal-wan-i2v or fal-kling-o1");
+            return ExitCode::from(3);
+        }
+    };
+    eprintln!("{}", estimate_line(variants, per_call_cost));
+    if let CostGate::Block {
+        estimated_usd,
+        ceiling_usd,
+    } = check_aggregate_cost(per_call_cost, variants, max_variants_cost)
+    {
+        eprintln!(
+            "aggregate cost ${estimated_usd:.4} exceeds --max-variants-cost ${ceiling_usd:.4}"
+        );
+        return ExitCode::from(2);
+    }
+    let seeds = enumerate_seeds(req.seed, variants);
+    let adapter_ref = &adapter;
+    let req_ref = &req;
+    let outcomes: Vec<(u64, Result<_, BackendError>, u64)> = std::thread::scope(|s| {
+        let handles: Vec<_> = seeds
+            .iter()
+            .copied()
+            .map(|seed_value| {
+                s.spawn(move || {
+                    let mut per_req: Img2VidRequest = req_ref.clone();
+                    per_req.seed = Some(seed_value);
+                    let start = std::time::Instant::now();
+                    let r = match adapter_ref {
+                        AdapterEnum::Wan(a) => a.generate(&per_req, mode),
+                        AdapterEnum::Kling(a) => a.generate(&per_req, mode),
+                    };
+                    (seed_value, r, start.elapsed().as_millis() as u64)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut records: Vec<VariantRecord<gamut::backends::video::VideoResult>> = Vec::new();
+    let mut succeeded = 0u32;
+    let mut total_cost = 0.0f32;
+    for (idx, (seed_value, result, elapsed_ms)) in outcomes.into_iter().enumerate() {
+        match result {
+            Ok(outcome) => {
+                succeeded += 1;
+                total_cost += outcome.cost_estimate_usd;
+                records.push(VariantRecord {
+                    index: idx as u32,
+                    seed: seed_value,
+                    response: Some(outcome.response),
+                    provider: Some(outcome.provider),
+                    request_hash: Some(outcome.request_hash),
+                    cached: outcome.cached,
+                    cost_estimate_usd: outcome.cost_estimate_usd,
+                    elapsed_ms,
+                    vlm_pass_count: None,
+                    vlm_total: None,
+                    error: None,
+                });
+            }
+            Err(e) => {
+                records.push(VariantRecord {
+                    index: idx as u32,
+                    seed: seed_value,
+                    response: None,
+                    provider: Some(provider.clone()),
+                    request_hash: None,
+                    cached: false,
+                    cost_estimate_usd: 0.0,
+                    elapsed_ms,
+                    vlm_pass_count: None,
+                    vlm_total: None,
+                    error: Some(e.to_string()),
+                });
+            }
+        }
+    }
+    let winner = select_winner(policy, &records);
+    let winner_reason = format_winner_reason(policy, winner, &records);
+    if let (Some(idx), Some(dest)) = (winner, out.as_ref()) {
+        if let Some(r) = records.get(idx as usize) {
+            if let Some(resp) = &r.response {
+                if resp.video_bytes > 0 {
+                    if let Err(e) = std::fs::copy(&resp.video_path, dest) {
+                        eprintln!(
+                            "copy {} → {}: {e}",
+                            resp.video_path.display(),
+                            dest.display()
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+        }
+    }
+    let manifest = VariantManifest {
+        select: policy,
+        requested: variants,
+        succeeded,
+        total_cost_usd: total_cost,
+        variants: records,
+        winner,
+        winner_reason,
+    };
+    let formatted = if pretty {
+        serde_json::to_string_pretty(&manifest)
+    } else {
+        serde_json::to_string(&manifest)
+    };
+    println!(
+        "{}",
+        formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+    );
+    if succeeded == 0 {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 #[cfg(test)]
