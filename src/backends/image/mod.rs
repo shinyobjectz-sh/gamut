@@ -6,6 +6,9 @@
 //!   cut of *just* the subject named in the prompt (EVF-SAM).
 //! - **`Txt2Img`** — generate stills (Flux Schnell). Used for
 //!   environment plates in Path B.
+//! - **`RefConditionedImgGen`** — generate a still conditioned on 1-10
+//!   reference images of the product (Seedream 4.5 edit). Used to
+//!   place a real product into a scene without cutout-composite seams.
 //!
 //! Plus `compose` — pure-local apply-mask + composite-over helpers.
 
@@ -24,6 +27,9 @@ pub const CLUSTER_SEGMENT: &str = "image_segment_by_text";
 
 /// Cluster identifier for txt2img.
 pub const CLUSTER_TXT2IMG: &str = "image_txt2img";
+
+/// Cluster identifier for reference-conditioned image gen.
+pub const CLUSTER_REF_IMG_GEN: &str = "image_ref_conditioned_gen";
 
 /// Text-prompted segmentation request — like bg-remove, but the prompt
 /// names what to keep ("the car", "the person on the left").
@@ -99,6 +105,52 @@ pub trait Txt2ImgBackend {
     fn generate(
         &self,
         request: &Txt2ImgRequest,
+        mode: RunMode,
+    ) -> Result<BackendCallOutcome<ImageResult>, BackendError>;
+}
+
+/// Reference-conditioned image-gen request — generate a scene-aware
+/// still conditioned on 1-10 reference images of the same subject.
+/// Replaces the cutout-composite step: the model places the product
+/// into the lighting, angle, and perspective of the prompted scene
+/// rather than pasting an isolated cutout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefConditionedImgRequest {
+    /// Scene prompt — describes the environment, lighting, framing.
+    pub prompt: String,
+    /// 1-10 public HTTPS URLs of reference images. The provider needs
+    /// fetchable URLs; local-path UX is wired separately (wb-m9qe).
+    pub image_urls: Vec<String>,
+    /// Image-size hint (`landscape_16_9`, `square_hd`, `portrait_4_3`).
+    #[serde(default = "default_image_size")]
+    pub image_size: String,
+    /// Random seed for reproducibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+}
+
+impl RefConditionedImgRequest {
+    /// Build a minimum-viable request from a prompt + reference URLs.
+    pub fn new(prompt: impl Into<String>, image_urls: Vec<String>) -> Self {
+        Self {
+            prompt: prompt.into(),
+            image_urls,
+            image_size: default_image_size(),
+            seed: None,
+        }
+    }
+}
+
+/// Cluster trait shared by every reference-conditioned img-gen adapter.
+pub trait RefConditionedImgGenBackend {
+    /// Provider name.
+    fn name(&self) -> &'static str;
+    /// Cost estimate.
+    fn estimate_cost(&self, request: &RefConditionedImgRequest) -> CostEstimate;
+    /// Generate the still. Returns a cached image (PNG/JPG) on disk.
+    fn generate(
+        &self,
+        request: &RefConditionedImgRequest,
         mode: RunMode,
     ) -> Result<BackendCallOutcome<ImageResult>, BackendError>;
 }
