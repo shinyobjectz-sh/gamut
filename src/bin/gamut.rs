@@ -48,6 +48,31 @@ enum Cmd {
         /// Output MP4 path. Defaults to <comp-stem>.mp4 alongside the input.
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Embed a signed C2PA content-credentials manifest in the output MP4.
+        /// EU AI Act Article 50 enforcement (Aug 2026) requires this for any
+        /// commercial AI-generated deliverable. Default OFF in v0; will flip
+        /// to default ON closer to the deadline. Uses the bundled test cert
+        /// unless --signing-key is provided.
+        #[arg(long)]
+        sign_c2pa: bool,
+        /// Optional title for the C2PA CreativeWork assertion. Defaults to
+        /// the composition file stem.
+        #[arg(long, requires = "sign_c2pa")]
+        title: Option<String>,
+        /// Optional author for the C2PA CreativeWork assertion.
+        #[arg(long, requires = "sign_c2pa")]
+        author: Option<String>,
+        /// Path to the backend cache root used to enumerate ingredients.
+        /// Defaults to `.gamut-cache/` relative to the composition file.
+        #[arg(long, requires = "sign_c2pa")]
+        cache_root: Option<PathBuf>,
+        /// PEM-encoded signing-cert chain (overrides the bundled test cert).
+        /// Required for production signing per the EU AI Act deadline.
+        #[arg(long, requires = "signing_key")]
+        signing_cert: Option<PathBuf>,
+        /// PEM-encoded private key matching `--signing-cert`.
+        #[arg(long, requires = "signing_cert")]
+        signing_key: Option<PathBuf>,
     },
     /// Lint a composition. Without --deep, only structural checks run.
     Verify {
@@ -254,6 +279,58 @@ enum Cmd {
     Director {
         #[command(subcommand)]
         op: DirectorOp,
+    },
+    /// C2PA content-credentials operations: sign a finished MP4, verify a
+    /// signed one. EU AI Act Article 50 enforcement begins Aug 2026.
+    C2pa {
+        #[command(subcommand)]
+        op: C2paOp,
+    },
+}
+
+/// C2PA subcommands. Sign attaches a signed manifest declaring AI-generation
+/// provenance + ingredient list; Verify parses a signed MP4 and reports
+/// validation state + ingredients + assertions.
+#[derive(Subcommand)]
+enum C2paOp {
+    /// Sign an existing MP4 with a C2PA manifest built from a comp.json + the
+    /// backend cache. Useful for retroactively signing files that were rendered
+    /// before `gamut render --sign-c2pa` existed.
+    Sign {
+        /// Input MP4 path.
+        input: PathBuf,
+        /// Output MP4 path (signed).
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Composition JSON whose scenes + cache become the manifest's
+        /// actions + ingredients.
+        #[arg(long)]
+        comp: PathBuf,
+        /// CreativeWork title. Defaults to the composition file stem.
+        #[arg(long)]
+        title: Option<String>,
+        /// CreativeWork author.
+        #[arg(long)]
+        author: Option<String>,
+        /// Backend cache root for ingredient discovery.
+        #[arg(long)]
+        cache_root: Option<PathBuf>,
+        /// Signing-cert chain PEM. Defaults to the bundled dev cert (untrusted
+        /// signer; OK for development, fails C2PA trust UIs).
+        #[arg(long, requires = "signing_key")]
+        signing_cert: Option<PathBuf>,
+        /// Private key PEM (paired with --signing-cert).
+        #[arg(long, requires = "signing_cert")]
+        signing_key: Option<PathBuf>,
+    },
+    /// Read a signed MP4 and report its C2PA manifest: validation state,
+    /// claim generator, ingredient list, assertion labels.
+    Verify {
+        /// Signed MP4 to inspect.
+        input: PathBuf,
+        /// Emit the full manifest store JSON instead of the one-line summary.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1517,7 +1594,27 @@ fn main() -> ExitCode {
         gamut::render::force_cpu();
     }
     match cli.cmd {
-        Cmd::Render { comp, out } => run_render(comp, out),
+        Cmd::Render {
+            comp,
+            out,
+            sign_c2pa,
+            title,
+            author,
+            cache_root,
+            signing_cert,
+            signing_key,
+        } => run_render(
+            comp,
+            out,
+            RenderC2paOpts {
+                sign: sign_c2pa,
+                title,
+                author,
+                cache_root,
+                signing_cert,
+                signing_key,
+            },
+        ),
         Cmd::Verify { comp, deep } => run_verify(comp, deep),
         Cmd::Query {
             comp,
@@ -1596,6 +1693,130 @@ fn main() -> ExitCode {
         Cmd::Music { op } => run_music(op),
         Cmd::Brief { op } => run_brief(op),
         Cmd::Director { op } => run_director(op),
+        Cmd::C2pa { op } => run_c2pa(op),
+    }
+}
+
+struct RenderC2paOpts {
+    sign: bool,
+    title: Option<String>,
+    author: Option<String>,
+    cache_root: Option<PathBuf>,
+    signing_cert: Option<PathBuf>,
+    signing_key: Option<PathBuf>,
+}
+
+fn run_c2pa(op: C2paOp) -> ExitCode {
+    use gamut::c2pa_credentials::{sign_mp4, verify};
+    use gamut::render_offline::Composition;
+    match op {
+        C2paOp::Sign {
+            input,
+            out,
+            comp,
+            title,
+            author,
+            cache_root,
+            signing_cert,
+            signing_key,
+        } => {
+            let (composition, root_dir) = match Composition::from_json_path(&comp) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error loading {}: {e}", comp.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let cache = cache_root.unwrap_or_else(|| root_dir.join(".gamut-cache"));
+            let cache_opt = if cache.exists() { Some(cache.as_path()) } else { None };
+            let key = match load_signing_key(signing_cert.as_deref(), signing_key.as_deref()) {
+                Ok(k) => k,
+                Err(code) => return code,
+            };
+            let auto_title = title.unwrap_or_else(|| {
+                comp.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("gamut export")
+                    .to_string()
+            });
+            match sign_mp4(
+                &composition,
+                cache_opt,
+                Some(auto_title.as_str()),
+                author.as_deref(),
+                &input,
+                &out,
+                key,
+            ) {
+                Ok(report) => {
+                    println!(
+                        "signed {} → {} ({})",
+                        input.display(),
+                        out.display(),
+                        report.summary
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("c2pa sign failed: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        C2paOp::Verify { input, json } => match verify(&input) {
+            Ok(report) => {
+                if json {
+                    println!("{}", report.raw_json);
+                } else {
+                    println!("{}", report.summary);
+                    if !report.ingredients.is_empty() {
+                        println!("ingredients:");
+                        for i in &report.ingredients {
+                            println!("  - {i}");
+                        }
+                    }
+                    println!("assertions:");
+                    for a in &report.assertion_labels {
+                        println!("  - {a}");
+                    }
+                }
+                if report.valid {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => {
+                eprintln!("c2pa verify failed: {e}");
+                ExitCode::from(2)
+            }
+        },
+    }
+}
+
+/// Load a caller-supplied signing key pair, or fall back to the bundled test
+/// cert when neither is supplied. Returns `Ok(None)` for the test-cert path.
+fn load_signing_key(
+    cert: Option<&std::path::Path>,
+    key: Option<&std::path::Path>,
+) -> Result<Option<gamut::c2pa_credentials::SigningKey>, ExitCode> {
+    match (cert, key) {
+        (Some(c), Some(k)) => {
+            let cert_pem = std::fs::read(c).map_err(|e| {
+                eprintln!("c2pa: read {}: {e}", c.display());
+                ExitCode::from(2)
+            })?;
+            let key_pem = std::fs::read(k).map_err(|e| {
+                eprintln!("c2pa: read {}: {e}", k.display());
+                ExitCode::from(2)
+            })?;
+            Ok(Some(gamut::c2pa_credentials::SigningKey {
+                cert_pem,
+                key_pem,
+                alg: c2pa::SigningAlg::Es256,
+            }))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -5603,7 +5824,7 @@ fn run_screenplay_parse(path: PathBuf, pretty: bool, out: Option<PathBuf>) -> Ex
     }
 }
 
-fn run_render(comp_path: PathBuf, out: Option<PathBuf>) -> ExitCode {
+fn run_render(comp_path: PathBuf, out: Option<PathBuf>, c2pa_opts: RenderC2paOpts) -> ExitCode {
     let out_path = out.unwrap_or_else(|| comp_path.with_extension("mp4"));
 
     let (comp, root_dir) = match Composition::from_json_path(&comp_path) {
@@ -5626,21 +5847,71 @@ fn run_render(comp_path: PathBuf, out: Option<PathBuf>) -> ExitCode {
         comp.audio_cues.len(),
     );
 
-    match render_composition(&comp, &root_dir, &out_path) {
-        Ok(stats) => {
-            let wav_bit = if stats.wav_bytes > 0 {
-                format!(", {} bytes wav", stats.wav_bytes)
-            } else {
-                String::new()
-            };
-            println!(
-                "done: {} frames, {} bytes mp4{}, {} ms",
-                stats.video_frames, stats.mp4_bytes, wav_bit, stats.elapsed_ms,
-            );
+    let stats = match render_composition(&comp, &root_dir, &out_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("render failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let wav_bit = if stats.wav_bytes > 0 {
+        format!(", {} bytes wav", stats.wav_bytes)
+    } else {
+        String::new()
+    };
+    println!(
+        "done: {} frames, {} bytes mp4{}, {} ms",
+        stats.video_frames, stats.mp4_bytes, wav_bit, stats.elapsed_ms,
+    );
+
+    if !c2pa_opts.sign {
+        return ExitCode::SUCCESS;
+    }
+    // Sign in place: write to a sibling `.signed.mp4`, then atomically swap.
+    // Two-step avoids losing the unsigned file if signing fails halfway.
+    let signed_tmp = out_path.with_extension("signed.mp4");
+    let cache_root = c2pa_opts
+        .cache_root
+        .unwrap_or_else(|| root_dir.join(".gamut-cache"));
+    let cache_opt = if cache_root.exists() {
+        Some(cache_root.as_path())
+    } else {
+        None
+    };
+    let key = match load_signing_key(
+        c2pa_opts.signing_cert.as_deref(),
+        c2pa_opts.signing_key.as_deref(),
+    ) {
+        Ok(k) => k,
+        Err(code) => return code,
+    };
+    let auto_title = c2pa_opts.title.unwrap_or_else(|| {
+        comp_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("gamut export")
+            .to_string()
+    });
+    match gamut::c2pa_credentials::sign_mp4(
+        &comp,
+        cache_opt,
+        Some(auto_title.as_str()),
+        c2pa_opts.author.as_deref(),
+        &out_path,
+        &signed_tmp,
+        key,
+    ) {
+        Ok(report) => {
+            if let Err(e) = std::fs::rename(&signed_tmp, &out_path) {
+                eprintln!("c2pa: rename signed mp4 failed: {e}");
+                return ExitCode::from(2);
+            }
+            println!("c2pa: {}", report.summary);
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("render failed: {e}");
+            eprintln!("c2pa sign failed (unsigned mp4 left at {}): {e}", out_path.display());
+            let _ = std::fs::remove_file(&signed_tmp);
             ExitCode::from(2)
         }
     }

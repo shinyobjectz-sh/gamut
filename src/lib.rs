@@ -31,6 +31,8 @@
 pub mod aspect;
 pub mod audio;
 pub mod backends;
+#[path = "c2pa/mod.rs"]
+pub mod c2pa_credentials;
 pub mod director;
 pub mod grammar;
 pub mod image_analysis;

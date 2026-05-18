@@ -112,8 +112,18 @@ twox-hash = "1"
 # default, no tokio.
 ureq = { version = "2", features = ["json", "tls"] }
 
+# C2PA content credentials. EU AI Act Article 50 enforcement begins
+# Aug 2026 — any AI-generated commercial deliverable shipped to EU
+# markets after that date must carry a C2PA manifest. We disable the
+# default `openssl` feature and the `default_http` feature (we don't
+# fetch remote manifests; signing is local). `rust_native_crypto`
+# gives us ES256/Ed25519 without OpenSSL. `file_io` enables the
+# stream-based sign/verify path used by Builder::sign + Reader::with_stream.
+c2pa = { version = "0.84", default-features = false, features = ["rust_native_crypto", "file_io"] }
+
 [[bin]]
 name = "gamut"
 path = "src/bin/gamut.rs"
 
 [dev-dependencies]
+tempfile = "3"
