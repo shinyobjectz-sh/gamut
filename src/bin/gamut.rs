@@ -523,6 +523,47 @@ enum ImageOp {
         #[arg(long)]
         pretty: bool,
     },
+    /// Reference-conditioned scene-aware still — multi-image input
+    /// (1-10 reference photos of the product) plus a scene prompt,
+    /// returns a fresh still with the product generated *into* the
+    /// scene's lighting, angle, and perspective. Replaces the
+    /// cutout-composite step of Path B (`Composite`) with no edge
+    /// seams. Backed by Fal Seedream 4.5 edit (~$0.04/image).
+    #[command(name = "scene-still")]
+    SceneStill {
+        /// Comma-separated list of public HTTPS URLs (1-10) of
+        /// reference photos. Local paths are not yet accepted here —
+        /// upload + signing UX ships separately (wb-m9qe).
+        #[arg(long, value_delimiter = ',')]
+        refs: Vec<String>,
+        /// Scene prompt — describe environment, lighting, framing.
+        #[arg(long)]
+        prompt: String,
+        /// Backend identifier. Currently `fal-seedream-v45-edit`.
+        #[arg(long, default_value = "fal-seedream-v45-edit")]
+        backend: String,
+        /// Image-size hint (`landscape_16_9`, `square_hd`, `portrait_4_3`).
+        #[arg(long, default_value = "landscape_16_9")]
+        image_size: String,
+        /// Random seed.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend permitted.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Optional destination path for the rendered still.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
     /// Pure-local composite: overlay an isolated foreground (with
     /// alpha) on a background image, producing an RGBA PNG. No backend
     /// call. Used as Step 3 of Path B: isolated subject + env plate
@@ -927,12 +968,108 @@ fn run_music(op: MusicOp) -> ExitCode {
 }
 
 fn run_image(op: ImageOp) -> ExitCode {
-    use gamut::backends::fal::{FalBirefnetAdapter, FalClient, FalEvfSamAdapter};
+    use gamut::backends::fal::{
+        FalBirefnetAdapter, FalClient, FalEvfSamAdapter, FalSeedreamEditAdapter,
+    };
     use gamut::backends::image::{
-        compose, BgRemoveBackend, BgRemoveRequest, SegmentByTextBackend, SegmentByTextRequest,
+        compose, BgRemoveBackend, BgRemoveRequest, RefConditionedImgGenBackend,
+        RefConditionedImgRequest, SegmentByTextBackend, SegmentByTextRequest,
     };
     use gamut::backends::{BackendError, RunMode};
     match op {
+        ImageOp::SceneStill {
+            refs,
+            prompt,
+            backend,
+            image_size,
+            seed,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        } => {
+            let refs: Vec<String> = refs.into_iter().filter(|s| !s.trim().is_empty()).collect();
+            if refs.is_empty() {
+                eprintln!("--refs is empty (need 1-10 HTTPS URLs)");
+                return ExitCode::from(3);
+            }
+            if let Some(bad) = refs.iter().find(|u| {
+                let lo = u.to_ascii_lowercase();
+                !(lo.starts_with("http://") || lo.starts_with("https://"))
+            }) {
+                eprintln!("--refs entry is not an http(s) URL: {bad}");
+                eprintln!("local-path UX ships separately (wb-m9qe); upload to a public URL for now.");
+                return ExitCode::from(3);
+            }
+            let mut req = RefConditionedImgRequest::new(prompt, refs);
+            req.image_size = image_size;
+            req.seed = seed;
+            let mode = if dry_run {
+                RunMode::DryRun
+            } else {
+                RunMode::Live { max_cost_usd: max_cost }
+            };
+            let outcome = match backend.as_str() {
+                "fal-seedream-v45-edit" => {
+                    let client = if dry_run {
+                        FalClient::with_key("dry-run", &cache)
+                    } else {
+                        match FalClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend fal-seedream-v45-edit: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = FalSeedreamEditAdapter::new(client);
+                    adapter.generate(&req, mode)
+                }
+                other => {
+                    eprintln!("unknown --backend '{other}', want fal-seedream-v45-edit");
+                    return ExitCode::from(3);
+                }
+            };
+            match outcome {
+                Ok(outcome) => {
+                    if let Some(dest) = out.as_ref() {
+                        if outcome.response.image_bytes > 0 {
+                            if let Err(e) = std::fs::copy(&outcome.response.image_path, dest) {
+                                eprintln!(
+                                    "copy {} → {}: {e}",
+                                    outcome.response.image_path.display(),
+                                    dest.display()
+                                );
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    let payload = serde_json::json!({
+                        "mode": outcome.mode,
+                        "provider": outcome.provider,
+                        "request_hash": outcome.request_hash,
+                        "cached": outcome.cached,
+                        "cost_estimate_usd": outcome.cost_estimate_usd,
+                        "result": outcome.response,
+                    });
+                    let formatted = if pretty {
+                        serde_json::to_string_pretty(&payload)
+                    } else {
+                        serde_json::to_string(&payload)
+                    };
+                    println!("{}", formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#)));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("image scene-still: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         ImageOp::Composite {
             foreground,
             background,
