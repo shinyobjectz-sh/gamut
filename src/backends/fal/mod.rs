@@ -30,8 +30,10 @@ use std::io::Read;
 use std::path::PathBuf;
 
 pub mod musicgen;
+pub mod wan_t2v;
 
 pub use musicgen::FalMusicGenAdapter;
+pub use wan_t2v::FalWanT2vAdapter;
 
 /// Env var the API key is read from.
 pub const KEY_ENV: &str = "FAL_KEY";

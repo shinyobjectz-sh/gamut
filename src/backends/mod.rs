@@ -38,6 +38,7 @@ pub mod pexels;
 pub mod pond5;
 pub mod stock;
 pub mod tts;
+pub mod video;
 
 pub use stock::{
     Orientation, StockItem, StockSearchBackend, StockSearchRequest, StockSearchResult,

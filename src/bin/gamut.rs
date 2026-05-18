@@ -460,6 +460,47 @@ enum DialogueOp {
 
 #[derive(Subcommand)]
 enum ShotOp {
+    /// Text-to-video generation across the `Txt2VidGen` cluster
+    /// (Fal Wan-T2V primary). Cached by request hash so identical
+    /// re-requests skip the API and return the same clip.
+    #[command(name = "txt2vid")]
+    Txt2Vid {
+        /// Generation prompt.
+        prompt: String,
+        /// Backend identifier. Currently `fal-wan-t2v`.
+        #[arg(long, default_value = "fal-wan-t2v")]
+        backend: String,
+        /// Desired clip duration in seconds. Models clamp to their
+        /// max length — Wan-T2V typically returns ~5s.
+        #[arg(long, default_value_t = 5.0)]
+        duration: f32,
+        /// Aspect ratio (`16:9`, `9:16`, `1:1`).
+        #[arg(long, default_value = "16:9")]
+        aspect: String,
+        /// Negative prompt (things to avoid).
+        #[arg(long)]
+        negative: Option<String>,
+        /// Random seed for reproducibility.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend permitted. Default 0.0 — refuses paid
+        /// requests until raised.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Optional destination path. When set, the cached MP4 is
+        /// copied here.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
     /// Stock-footage search across cluster providers (Pexels primary,
     /// Pond5 fallback).
     Search {
@@ -832,11 +873,105 @@ fn run_dialogue(op: DialogueOp) -> ExitCode {
 }
 
 fn run_shot(op: ShotOp) -> ExitCode {
+    use gamut::backends::fal::{FalClient, FalWanT2vAdapter};
     use gamut::backends::pexels::PexelsAdapter;
     use gamut::backends::pond5::Pond5Adapter;
     use gamut::backends::stock::{Orientation, StockSearchBackend, StockSearchRequest};
+    use gamut::backends::video::{Txt2VidGenBackend, Txt2VidRequest};
     use gamut::backends::{BackendError, RunMode};
     match op {
+        ShotOp::Txt2Vid {
+            prompt,
+            backend,
+            duration,
+            aspect,
+            negative,
+            seed,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        } => {
+            let req = Txt2VidRequest {
+                prompt,
+                negative_prompt: negative,
+                duration_secs: duration,
+                aspect_ratio: aspect,
+                seed,
+            };
+            let mode = if dry_run {
+                RunMode::DryRun
+            } else {
+                RunMode::Live {
+                    max_cost_usd: max_cost,
+                }
+            };
+            let outcome = match backend.as_str() {
+                "fal-wan-t2v" => {
+                    let client = if dry_run {
+                        FalClient::with_key("dry-run", &cache)
+                    } else {
+                        match FalClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend fal-wan-t2v: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = FalWanT2vAdapter::new(client);
+                    adapter.generate(&req, mode)
+                }
+                other => {
+                    eprintln!("unknown --backend '{other}', want fal-wan-t2v");
+                    return ExitCode::from(3);
+                }
+            };
+            match outcome {
+                Ok(outcome) => {
+                    if let Some(dest) = out.as_ref() {
+                        if outcome.response.video_bytes > 0 {
+                            if let Err(e) =
+                                std::fs::copy(&outcome.response.video_path, dest)
+                            {
+                                eprintln!(
+                                    "copy {} → {}: {e}",
+                                    outcome.response.video_path.display(),
+                                    dest.display()
+                                );
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    let payload = serde_json::json!({
+                        "mode": outcome.mode,
+                        "provider": outcome.provider,
+                        "request_hash": outcome.request_hash,
+                        "cached": outcome.cached,
+                        "cost_estimate_usd": outcome.cost_estimate_usd,
+                        "result": outcome.response,
+                    });
+                    let formatted = if pretty {
+                        serde_json::to_string_pretty(&payload)
+                    } else {
+                        serde_json::to_string(&payload)
+                    };
+                    println!(
+                        "{}",
+                        formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("shot txt2vid: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         ShotOp::Search {
             query,
             backend,
