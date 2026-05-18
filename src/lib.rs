@@ -31,6 +31,7 @@
 pub mod audio;
 pub mod backends;
 pub mod grammar;
+pub mod image_analysis;
 pub mod motion;
 pub mod query;
 pub mod render;
