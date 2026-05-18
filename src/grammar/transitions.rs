@@ -209,6 +209,7 @@ mod tests {
     fn flat_velocity(duration: f32, bpm: f32) -> VelocityProfile {
         VelocityProfile {
             duration_secs: duration,
+            mean_bpm: bpm,
             anchors: vec![
                 Anchor { t: 0.0, bpm, label: None },
                 Anchor { t: duration, bpm, label: None },

@@ -67,7 +67,8 @@ pub fn plan_from_screenplay(
                     if scene_idx < scenes.len() {
                         scenes[scene_idx].shot_count = count;
                         // Derive an action line from the two most-recent
-                        // unique speakers when we have them.
+                        // unique speakers when we have them, and attach
+                        // OnAllowedSide checks to every shot in the scene.
                         if current_scene_speakers.len() >= 2 {
                             scenes[scene_idx].action_line = Some(ActionLine {
                                 from: [0.2, 0.5],
@@ -78,6 +79,10 @@ pub fn plan_from_screenplay(
                                     .cloned()
                                     .collect(),
                             });
+                            let scene_end = current_scene_first_shot + count;
+                            for shot in &mut shots[current_scene_first_shot..scene_end] {
+                                shot.expected_checks.push(ExpectedCheck::OnAllowedSide);
+                            }
                         }
                     }
                 }
@@ -120,7 +125,12 @@ pub fn plan_from_screenplay(
                     motion_vector_exit: None,
                     motion_vector_entry: None,
                     audio_ref: None,
-                    expected_checks: vec![ExpectedCheck::OnAllowedSide],
+                    // OnAllowedSide is only meaningful for scenes with two
+                    // speakers (action_line gets populated at scene close).
+                    // We can't know that yet on the establishing shot, so
+                    // leave checks empty and patch them in at scene close
+                    // when an action_line gets attached.
+                    expected_checks: vec![],
                 };
                 t += duration;
                 shots.push(shot);
@@ -230,12 +240,12 @@ pub fn plan_from_screenplay(
                     motion_vector_exit: None,
                     motion_vector_entry: None,
                     audio_ref: Some(format!("vo/{character}-{elem_idx}.mp3")),
-                    expected_checks: vec![
-                        ExpectedCheck::OnAllowedSide,
-                        ExpectedCheck::SubjectVisible {
-                            selector: format!("#{}", character.to_ascii_lowercase()),
-                        },
-                    ],
+                    // OnAllowedSide is attached on scene close when the
+                    // action_line lands (we don't know if there are two
+                    // speakers yet on the first dialogue beat).
+                    expected_checks: vec![ExpectedCheck::SubjectVisible {
+                        selector: format!("#{}", character.to_ascii_lowercase()),
+                    }],
                 };
                 t += duration;
                 shots.push(shot);
@@ -258,6 +268,10 @@ pub fn plan_from_screenplay(
                     to: [0.8, 0.5],
                     labels: current_scene_speakers.iter().take(2).cloned().collect(),
                 });
+                let scene_end = current_scene_first_shot + count;
+                for shot in &mut shots[current_scene_first_shot..scene_end] {
+                    shot.expected_checks.push(ExpectedCheck::OnAllowedSide);
+                }
             }
         }
     }
@@ -340,6 +354,7 @@ mod tests {
     fn baseline_velocity(duration: f32) -> VelocityProfile {
         VelocityProfile {
             duration_secs: duration,
+            mean_bpm: 0.0,
             anchors: vec![
                 crate::velocity::Anchor { t: 0.0, bpm: 90.0, label: None },
                 crate::velocity::Anchor { t: duration, bpm: 90.0, label: None },

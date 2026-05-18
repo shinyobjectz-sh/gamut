@@ -94,10 +94,13 @@ pub fn propose_from_screenplay(screenplay: &Screenplay) -> VelocityProfile {
 
     let anchors = simplify_anchors(anchors);
 
-    VelocityProfile {
+    let mut profile = VelocityProfile {
         duration_secs: t.max(1.0),
+        mean_bpm: 0.0,
         anchors,
-    }
+    };
+    profile.refresh_mean_bpm();
+    profile
 }
 
 fn score_element(element: &Element, current_bpm: f32) -> (f32, f32, Option<String>) {
@@ -218,7 +221,7 @@ The chase. Cars screech. Glass shatters. Bodies fly. Sirens wail in the distance
         let s = parse(src).unwrap();
         let v = propose_from_screenplay(&s);
         // Mean BPM should be above baseline 80.
-        assert!(v.mean_bpm() >= 60.0, "got {}", v.mean_bpm());
+        assert!(v.mean_bpm >= 60.0, "got {}", v.mean_bpm);
     }
 
     #[test]

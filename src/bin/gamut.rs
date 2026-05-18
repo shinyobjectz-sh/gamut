@@ -238,13 +238,16 @@ enum ShaderOp {
 
 #[derive(Subcommand)]
 enum ScreenplayOp {
-    /// Parse a `.fountain` screenplay and emit JSON to stdout.
+    /// Parse a `.fountain` screenplay and emit JSON.
     Parse {
         /// Path to the Fountain source file.
         path: PathBuf,
         /// Pretty-print the emitted JSON. Default: compact.
         #[arg(long)]
         pretty: bool,
+        /// Optional output path. Without it, JSON goes to stdout.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -611,8 +614,8 @@ fn main() -> ExitCode {
             eprintln!("gamut shader: not yet implemented — tracked at wb-so23 (Phase 7a).");
             ExitCode::from(3)
         }
-        Cmd::Screenplay { op: ScreenplayOp::Parse { path, pretty } } => {
-            run_screenplay_parse(path, pretty)
+        Cmd::Screenplay { op: ScreenplayOp::Parse { path, pretty, out } } => {
+            run_screenplay_parse(path, pretty, out)
         }
         Cmd::Velocity { op } => run_velocity(op),
         Cmd::Storyboard { op } => run_storyboard(op),
@@ -1464,7 +1467,7 @@ fn read_profile(path: &PathBuf) -> Result<gamut::velocity::VelocityProfile, Stri
     serde_json::from_str(&src).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
-fn run_screenplay_parse(path: PathBuf, pretty: bool) -> ExitCode {
+fn run_screenplay_parse(path: PathBuf, pretty: bool, out: Option<PathBuf>) -> ExitCode {
     let src = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => {
@@ -1484,12 +1487,20 @@ fn run_screenplay_parse(path: PathBuf, pretty: bool) -> ExitCode {
     } else {
         serde_json::to_string(&screenplay)
     };
-    match json {
-        Ok(s) => {
+    match (json, out) {
+        (Ok(s), Some(p)) => {
+            if let Err(e) = std::fs::write(&p, &s) {
+                eprintln!("write {}: {e}", p.display());
+                return ExitCode::from(2);
+            }
+            eprintln!("wrote {}", p.display());
+            ExitCode::SUCCESS
+        }
+        (Ok(s), None) => {
             println!("{s}");
             ExitCode::SUCCESS
         }
-        Err(e) => {
+        (Err(e), _) => {
             eprintln!("serialize: {e}");
             ExitCode::from(2)
         }

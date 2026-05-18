@@ -131,7 +131,7 @@ pub fn render_curve_svg(profile: &VelocityProfile, validation: Option<&Validatio
         );
     }
 
-    let mean = profile.mean_bpm();
+    let mean = profile.mean_bpm;
     let _ = write!(
         svg,
         "<text x='{x:.1}' y='{y:.1}' fill='#e5e7eb' font-size='12'>Velocity profile · {dur:.1}s · mean {mean:.1} BPM</text>",
@@ -160,6 +160,7 @@ mod tests {
     fn svg_contains_polyline() {
         let p = VelocityProfile {
             duration_secs: 10.0,
+            mean_bpm: 0.0,
             anchors: vec![
                 Anchor { t: 0.0, bpm: 80.0, label: Some("open".into()) },
                 Anchor { t: 5.0, bpm: 130.0, label: None },
@@ -175,7 +176,7 @@ mod tests {
 
     #[test]
     fn empty_profile_doesnt_panic() {
-        let p = VelocityProfile { duration_secs: 1.0, anchors: vec![] };
+        let p = VelocityProfile { duration_secs: 1.0, mean_bpm: 0.0, anchors: vec![] };
         let svg = render_curve_svg(&p, None);
         assert!(svg.contains("<svg"));
         assert!(svg.contains("</svg>"));
@@ -185,6 +186,7 @@ mod tests {
     fn label_is_escaped() {
         let p = VelocityProfile {
             duration_secs: 2.0,
+            mean_bpm: 0.0,
             anchors: vec![Anchor {
                 t: 0.0,
                 bpm: 100.0,

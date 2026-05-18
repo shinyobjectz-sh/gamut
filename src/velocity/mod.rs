@@ -22,6 +22,12 @@ pub use render_curve::render_curve_svg;
 pub struct VelocityProfile {
     /// Total duration of the profile, seconds.
     pub duration_secs: f32,
+    /// Pre-computed mean BPM weighted by segment duration. Surfaced as a
+    /// top-level field so agents can read the target tempo without
+    /// having to integrate the anchor curve themselves. Producers set
+    /// this; consumers can also call `mean_bpm()` to recompute.
+    #[serde(default)]
+    pub mean_bpm: f32,
     /// Anchors sorted by `t` ascending. At least two are required for a
     /// useful profile (start + end). `bpm_at` handles the degenerate
     /// 0/1-anchor cases by clamping.
@@ -70,12 +76,13 @@ impl VelocityProfile {
         }
     }
 
-    /// Average BPM across the profile, weighted by segment duration.
-    pub fn mean_bpm(&self) -> f32 {
+    /// Recompute the mean BPM directly from the anchors via duration-
+    /// weighted trapezoidal integration. Producers call this after
+    /// mutating anchors so the `mean_bpm` field stays in sync.
+    pub fn compute_mean_bpm(&self) -> f32 {
         if self.anchors.len() < 2 {
             return self.anchors.first().map(|a| a.bpm).unwrap_or(0.0);
         }
-        // Trapezoidal integration of bpm(t) over [first.t, last.t].
         let mut sum = 0.0;
         let mut span = 0.0;
         for pair in self.anchors.windows(2) {
@@ -90,6 +97,13 @@ impl VelocityProfile {
         } else {
             self.anchors[0].bpm
         }
+    }
+
+    /// Refresh the stored `mean_bpm` field from the current anchors.
+    /// Call after editing anchors so consumers reading the JSON output
+    /// see the right value.
+    pub fn refresh_mean_bpm(&mut self) {
+        self.mean_bpm = self.compute_mean_bpm();
     }
 
     /// Sample the profile at uniform intervals — useful for plotting or
@@ -118,6 +132,7 @@ mod tests {
     fn profile() -> VelocityProfile {
         VelocityProfile {
             duration_secs: 10.0,
+            mean_bpm: 0.0,
             anchors: vec![
                 Anchor { t: 0.0, bpm: 60.0, label: None },
                 Anchor { t: 5.0, bpm: 120.0, label: None },
@@ -144,7 +159,7 @@ mod tests {
     fn mean_bpm_weighted() {
         let p = profile();
         // Trapezoid: (60+120)/2 * 5 + (120+90)/2 * 5 = 450 + 525 = 975 over 10 = 97.5
-        assert!((p.mean_bpm() - 97.5).abs() < 0.01);
+        assert!((p.compute_mean_bpm() - 97.5).abs() < 0.01);
     }
 
     #[test]

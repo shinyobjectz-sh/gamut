@@ -65,7 +65,7 @@ impl RefConditionedMusicRequest {
         velocity: &VelocityProfile,
         style: impl Into<String>,
     ) -> Self {
-        let mean = velocity.mean_bpm();
+        let mean = velocity.mean_bpm;
         let style = style.into();
         let arc = render_velocity_arc(velocity);
         let prompt = format!("{style}, {arc}, {mean:.0} bpm average");
@@ -95,7 +95,7 @@ fn render_velocity_arc(velocity: &VelocityProfile) -> String {
     let mut picked: Vec<usize> = vec![0, last_idx];
     if anchors.len() > 4 {
         // Sort interior anchors by |bpm − mean|, take top 2.
-        let mean = velocity.mean_bpm();
+        let mean = velocity.mean_bpm;
         let mut interior: Vec<usize> = (1..last_idx).collect();
         interior.sort_by(|a, b| {
             (anchors[*b].bpm - mean)
@@ -188,6 +188,7 @@ mod tests {
     fn velocity_arc_describes_the_curve() {
         let v = VelocityProfile {
             duration_secs: 30.0,
+            mean_bpm: 0.0,
             anchors: vec![
                 Anchor { t: 0.0, bpm: 60.0, label: Some("calm".into()) },
                 Anchor { t: 8.0, bpm: 95.0, label: Some("build".into()) },
@@ -205,6 +206,7 @@ mod tests {
     fn from_velocity_emits_useful_prompt() {
         let v = VelocityProfile {
             duration_secs: 20.0,
+            mean_bpm: 0.0,
             anchors: vec![
                 Anchor { t: 0.0, bpm: 80.0, label: None },
                 Anchor { t: 20.0, bpm: 120.0, label: None },

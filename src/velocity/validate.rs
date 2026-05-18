@@ -158,6 +158,7 @@ mod tests {
         // stable.
         let p = VelocityProfile {
             duration_secs: 10.0,
+            mean_bpm: 0.0,
             anchors: vec![
                 Anchor { t: 0.0, bpm: 90.0, label: None },
                 Anchor { t: 5.0, bpm: 120.0, label: None },
