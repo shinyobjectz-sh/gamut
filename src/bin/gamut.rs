@@ -523,6 +523,74 @@ enum ImageOp {
         #[arg(long)]
         pretty: bool,
     },
+    /// Negative-space scorer — rank grid cells by how clean they are
+    /// for a text overlay (low edge density + low brightness variance).
+    /// Pure-local Sobel + statistics; no backend call. Each cell ships
+    /// a suggested text color and required scrim opacity for WCAG AA.
+    #[command(name = "negative-space")]
+    NegativeSpace {
+        /// Path to the source PNG/JPG.
+        image: PathBuf,
+        /// Grid rows. Default 3.
+        #[arg(long, default_value_t = 3)]
+        rows: u32,
+        /// Grid columns. Default 3.
+        #[arg(long, default_value_t = 3)]
+        cols: u32,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// Heuristic saliency map. Center-bias × edge-density per cell —
+    /// not a trained model. Returns a `rows × cols` heatmap plus
+    /// top-N attractor cells. Use the complement of these cells when
+    /// placing text overlays.
+    Saliency {
+        /// Path to the source PNG/JPG.
+        image: PathBuf,
+        /// Grid rows. Default 9.
+        #[arg(long, default_value_t = 9)]
+        rows: u32,
+        /// Grid columns. Default 9.
+        #[arg(long, default_value_t = 9)]
+        cols: u32,
+        /// Number of attractor cells to return. Default 3.
+        #[arg(long, default_value_t = 3)]
+        top_n: usize,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// OCR the source image to detect baked-in text. Currently a stub
+    /// — `fal-ai/got-ocr` is the only viable provider and needs the
+    /// queue API; see `image_analysis::ocr` for the wiring plan.
+    Ocr {
+        /// Path to the source PNG/JPG.
+        image: PathBuf,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// WCAG contrast check for a candidate text region. Computes the
+    /// mean luminance under the region, the WCAG ratio against the
+    /// given text color, and (when below threshold) a scrim opacity
+    /// that would lift it above the threshold.
+    Contrast {
+        /// Path to the source PNG/JPG.
+        image: PathBuf,
+        /// Region as `X,Y,W,H` in pixel coords.
+        #[arg(long)]
+        region: String,
+        /// Text color as `#RGB` or `#RRGGBB`.
+        #[arg(long)]
+        text_color: String,
+        /// WCAG threshold. Default 4.5 (AA for normal text).
+        #[arg(long, default_value_t = 4.5)]
+        threshold: f32,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
     /// Pure-local composite: overlay an isolated foreground (with
     /// alpha) on a background image, producing an RGBA PNG. No backend
     /// call. Used as Step 3 of Path B: isolated subject + env plate
@@ -926,13 +994,108 @@ fn run_music(op: MusicOp) -> ExitCode {
     }
 }
 
+/// Parse `X,Y,W,H` into a `BoundingRect`. Whitespace permitted.
+fn parse_region(s: &str) -> Result<gamut::image_analysis::BoundingRect, String> {
+    let parts: Vec<&str> = s.split(',').map(|t| t.trim()).collect();
+    if parts.len() != 4 {
+        return Err(format!("region must be X,Y,W,H — got '{s}'"));
+    }
+    let x: u32 = parts[0].parse().map_err(|e| format!("x: {e}"))?;
+    let y: u32 = parts[1].parse().map_err(|e| format!("y: {e}"))?;
+    let w: u32 = parts[2].parse().map_err(|e| format!("w: {e}"))?;
+    let h: u32 = parts[3].parse().map_err(|e| format!("h: {e}"))?;
+    Ok(gamut::image_analysis::BoundingRect::new(x, y, w, h))
+}
+
+/// Run an image-analysis closure and emit the `{ok, result, exec_ms}`
+/// JSON envelope that all four analyses share.
+fn emit_analysis<T, F>(pretty: bool, f: F) -> ExitCode
+where
+    T: serde::Serialize,
+    F: FnOnce() -> Result<T, gamut::image_analysis::AnalysisError>,
+{
+    let started = Instant::now();
+    let outcome = f();
+    let exec_ms = started.elapsed().as_millis() as u64;
+    match outcome {
+        Ok(result) => {
+            let payload = serde_json::json!({
+                "ok": true,
+                "result": result,
+                "exec_ms": exec_ms,
+            });
+            let formatted = if pretty {
+                serde_json::to_string_pretty(&payload)
+            } else {
+                serde_json::to_string(&payload)
+            };
+            println!("{}", formatted.unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"{e}"}}"#)));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let payload = serde_json::json!({
+                "ok": false,
+                "error": e.to_string(),
+                "exec_ms": exec_ms,
+            });
+            let formatted = if pretty {
+                serde_json::to_string_pretty(&payload)
+            } else {
+                serde_json::to_string(&payload)
+            };
+            println!("{}", formatted.unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"{e}"}}"#)));
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn run_image(op: ImageOp) -> ExitCode {
     use gamut::backends::fal::{FalBirefnetAdapter, FalClient, FalEvfSamAdapter};
     use gamut::backends::image::{
         compose, BgRemoveBackend, BgRemoveRequest, SegmentByTextBackend, SegmentByTextRequest,
     };
     use gamut::backends::{BackendError, RunMode};
+    use gamut::image_analysis;
     match op {
+        ImageOp::NegativeSpace {
+            image,
+            rows,
+            cols,
+            pretty,
+        } => emit_analysis(pretty, || image_analysis::negative_space::analyze(&image, rows, cols)),
+        ImageOp::Saliency {
+            image,
+            rows,
+            cols,
+            top_n,
+            pretty,
+        } => emit_analysis(pretty, || image_analysis::saliency::analyze(&image, rows, cols, top_n)),
+        ImageOp::Ocr { image, pretty } => emit_analysis(pretty, || image_analysis::ocr::analyze(&image)),
+        ImageOp::Contrast {
+            image,
+            region,
+            text_color,
+            threshold,
+            pretty,
+        } => {
+            let parsed_region = match parse_region(&region) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("image contrast: {e}");
+                    return ExitCode::from(3);
+                }
+            };
+            let parsed_color = match image_analysis::Rgb::parse_hex(&text_color) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("image contrast: {e}");
+                    return ExitCode::from(3);
+                }
+            };
+            emit_analysis(pretty, || {
+                image_analysis::contrast::analyze(&image, parsed_region, parsed_color, threshold)
+            })
+        }
         ImageOp::Composite {
             foreground,
             background,
