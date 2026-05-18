@@ -1,12 +1,13 @@
 //! [`AudioCue`] — one schedule entry for the audio mixer.
 
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// One audio cue scheduled on the gamut timeline.
 ///
 /// Mirrors `gamut_ir::AudioCue` but adds the resolved `asset_path` and a
 /// stable `id` for cross-cue ducking references.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioCue {
     /// Stable cue id, referenced by other cues' `duck_targets`.
     pub id: String,
@@ -37,6 +38,17 @@ pub struct AudioCue {
 
     /// How many dB to reduce ducked cues by. Typical: 12.0.
     pub duck_db: f32,
+
+    /// When true, the mixer snaps this cue's `start_frame` to the
+    /// nearest detected onset of the `music`-tagged cue (within a
+    /// ±0.3s window). Off by default — set per-cue for narration that
+    /// should land on a drum hit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub align_to_beat: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl AudioCue {
@@ -98,7 +110,46 @@ mod tests {
             fade_out_frames: 0,
             duck_targets: vec![],
             duck_db: 0.0,
+            align_to_beat: false,
         }
+    }
+
+    #[test]
+    fn serde_round_trip_align_to_beat_false_is_omitted() {
+        let cue = mk_cue(0, 10);
+        let json = serde_json::to_string(&cue).unwrap();
+        assert!(
+            !json.contains("align_to_beat"),
+            "align_to_beat=false should be omitted via skip_serializing_if; got: {json}",
+        );
+        let back: AudioCue = serde_json::from_str(&json).unwrap();
+        assert!(!back.align_to_beat);
+    }
+
+    #[test]
+    fn serde_round_trip_align_to_beat_true_is_emitted() {
+        let mut cue = mk_cue(0, 10);
+        cue.align_to_beat = true;
+        let json = serde_json::to_string(&cue).unwrap();
+        assert!(
+            json.contains("\"align_to_beat\":true"),
+            "expected align_to_beat=true to round-trip; got: {json}",
+        );
+        let back: AudioCue = serde_json::from_str(&json).unwrap();
+        assert!(back.align_to_beat);
+    }
+
+    #[test]
+    fn serde_default_align_to_beat_when_missing() {
+        let json = r#"{
+            "id": "t", "asset_path": "x",
+            "start_frame": 0, "duration_frames": 10,
+            "volume": 1.0, "pan": 0.0,
+            "fade_in_frames": 0, "fade_out_frames": 0,
+            "duck_targets": [], "duck_db": 0.0
+        }"#;
+        let cue: AudioCue = serde_json::from_str(json).unwrap();
+        assert!(!cue.align_to_beat);
     }
 
     #[test]

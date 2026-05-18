@@ -36,6 +36,7 @@ const BASE_SHOT_SECS: f32 = 2.0;
 const MIN_SHOT_SECS: f32 = 0.4;
 const MAX_SHOT_SECS: f32 = 6.0;
 const LONG_ACTION_WORDS: usize = 40;
+const ONSET_SNAP_TOLERANCE_SECS: f32 = 0.3;
 
 /// Plan a storyboard from a parsed screenplay + velocity profile.
 ///
@@ -49,6 +50,37 @@ pub fn plan_from_screenplay(
     velocity_ref: impl Into<String>,
     fps: u32,
     resolution: [u32; 2],
+) -> Storyboard {
+    plan_from_screenplay_with_onsets(
+        screenplay,
+        velocity,
+        screenplay_ref,
+        velocity_ref,
+        fps,
+        resolution,
+        None,
+    )
+}
+
+/// Same as [`plan_from_screenplay`] but additionally snaps scene
+/// boundaries to the nearest detected music onset (within
+/// [`ONSET_SNAP_TOLERANCE_SECS`] of the heuristic boundary).
+///
+/// `onsets` is a slice of onset times in seconds, sorted ascending.
+/// When `None` or empty, behavior is identical to `plan_from_screenplay`.
+///
+/// The first scene always starts at `0.0`. Subsequent scene starts (and
+/// therefore the prior scene's `duration_secs`) snap to the nearest
+/// onset within tolerance. The last scene's duration is adjusted so the
+/// storyboard's `duration_secs` matches the un-snapped total.
+pub fn plan_from_screenplay_with_onsets(
+    screenplay: &Screenplay,
+    velocity: &VelocityProfile,
+    screenplay_ref: impl Into<String>,
+    velocity_ref: impl Into<String>,
+    fps: u32,
+    resolution: [u32; 2],
+    onsets: Option<&[f32]>,
 ) -> Storyboard {
     let mut shots: Vec<Shot> = Vec::new();
     let mut scenes: Vec<SceneAnnotation> = Vec::new();
@@ -276,9 +308,17 @@ pub fn plan_from_screenplay(
         }
     }
 
+    let total_duration = t.max(0.1);
+
+    if let Some(o) = onsets {
+        if !o.is_empty() {
+            snap_scene_boundaries_to_onsets(&scenes, &mut shots, o, total_duration);
+        }
+    }
+
     Storyboard {
         version: 1,
-        duration_secs: t.max(0.1),
+        duration_secs: total_duration,
         fps,
         resolution,
         screenplay_ref: screenplay_ref.into(),
@@ -288,6 +328,66 @@ pub fn plan_from_screenplay(
         scenes,
         shots,
     }
+}
+
+/// Snap scene boundaries (the start of every scene after the first) to
+/// the nearest onset within [`ONSET_SNAP_TOLERANCE_SECS`]. Shots inside
+/// each scene get their `start_secs` shifted by the same delta as the
+/// scene's first shot so within-scene timing stays intact. The last
+/// scene's last shot's `duration_secs` is adjusted to preserve
+/// `total_duration`.
+fn snap_scene_boundaries_to_onsets(
+    scenes: &[crate::storyboard::SceneAnnotation],
+    shots: &mut [crate::storyboard::Shot],
+    onsets: &[f32],
+    total_duration: f32,
+) {
+    if scenes.len() < 2 || shots.is_empty() {
+        return;
+    }
+
+    for scene in scenes.iter().skip(1) {
+        let first_idx = scene.first_shot;
+        if first_idx >= shots.len() || scene.shot_count == 0 {
+            continue;
+        }
+        let original_start = shots[first_idx].start_secs;
+        if let Some(onset) = nearest_onset_within(onsets, original_start, ONSET_SNAP_TOLERANCE_SECS)
+        {
+            let delta = onset - original_start;
+            if delta.abs() < 1e-6 {
+                continue;
+            }
+            let scene_end = first_idx + scene.shot_count;
+            for shot in &mut shots[first_idx..scene_end] {
+                shot.start_secs += delta;
+            }
+            if first_idx > 0 {
+                let prev = &mut shots[first_idx - 1];
+                prev.duration_secs = (onset - prev.start_secs).max(MIN_SHOT_SECS);
+            }
+        }
+    }
+
+    let last = shots.len() - 1;
+    let last_start = shots[last].start_secs;
+    shots[last].duration_secs = (total_duration - last_start).max(MIN_SHOT_SECS);
+}
+
+/// Return the onset closest to `target` if within `tolerance` seconds,
+/// else `None`. Onsets are assumed sorted but a linear scan is fine for
+/// the per-scene-boundary call site (scenes are O(10s), onsets O(100s)).
+fn nearest_onset_within(onsets: &[f32], target: f32, tolerance: f32) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    let mut best_d = tolerance;
+    for &o in onsets {
+        let d = (o - target).abs();
+        if d <= best_d {
+            best_d = d;
+            best = Some(o);
+        }
+    }
+    best
 }
 
 fn shot_duration(velocity: &VelocityProfile, t: f32, base: f32) -> f32 {
@@ -463,6 +563,144 @@ Chaos.
             )
         });
         assert!(has_smash, "expected one shot to carry SmashCut with no duration");
+    }
+
+    #[test]
+    fn nearest_onset_exact_match() {
+        let onsets = [1.0_f32, 2.0, 3.0];
+        assert_eq!(nearest_onset_within(&onsets, 2.0, 0.3), Some(2.0));
+    }
+
+    #[test]
+    fn nearest_onset_within_tolerance() {
+        let onsets = [1.0_f32, 2.0, 3.0];
+        // 2.2 is within 0.3 of 2.0
+        assert_eq!(nearest_onset_within(&onsets, 2.2, 0.3), Some(2.0));
+        // 1.8 is within 0.3 of 2.0 (closer than 1.0 at 0.8 away)
+        assert_eq!(nearest_onset_within(&onsets, 1.8, 0.3), Some(2.0));
+    }
+
+    #[test]
+    fn nearest_onset_outside_tolerance() {
+        let onsets = [1.0_f32, 2.0, 3.0];
+        // 2.5 is 0.5 from both 2.0 and 3.0 → outside 0.3
+        assert_eq!(nearest_onset_within(&onsets, 2.5, 0.3), None);
+        // empty list
+        assert_eq!(nearest_onset_within(&[], 1.0, 0.3), None);
+    }
+
+    #[test]
+    fn empty_onsets_falls_back_to_heuristic() {
+        let src = r#"INT. ROOM - DAY
+
+She sits.
+
+INT. STREET - DAY
+
+Chaos.
+"#;
+        let s = parse(src).unwrap();
+        let v = baseline_velocity(15.0);
+        let sb_plain = plan_from_screenplay(&s, &v, "x.fountain", "v.json", 30, [1920, 1080]);
+        let sb_empty = plan_from_screenplay_with_onsets(
+            &s,
+            &v,
+            "x.fountain",
+            "v.json",
+            30,
+            [1920, 1080],
+            Some(&[]),
+        );
+        assert_eq!(sb_plain.shots.len(), sb_empty.shots.len());
+        for (a, b) in sb_plain.shots.iter().zip(sb_empty.shots.iter()) {
+            assert!((a.start_secs - b.start_secs).abs() < 1e-5);
+            assert!((a.duration_secs - b.duration_secs).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn single_onset_snaps_one_scene_boundary() {
+        // Two scenes — second scene's heuristic boundary lands somewhere
+        // around the first scene's total. We pick an onset ~0.2s off to
+        // force a snap.
+        let src = r#"INT. ROOM - DAY
+
+She sits.
+
+INT. STREET - DAY
+
+Chaos.
+"#;
+        let s = parse(src).unwrap();
+        let v = baseline_velocity(15.0);
+        let sb_plain = plan_from_screenplay(&s, &v, "x.fountain", "v.json", 30, [1920, 1080]);
+        let scene2_first = sb_plain.scenes[1].first_shot;
+        let original = sb_plain.shots[scene2_first].start_secs;
+        let onset = original + 0.15;
+        let sb_snapped = plan_from_screenplay_with_onsets(
+            &s,
+            &v,
+            "x.fountain",
+            "v.json",
+            30,
+            [1920, 1080],
+            Some(&[onset]),
+        );
+        let new_start = sb_snapped.shots[scene2_first].start_secs;
+        assert!(
+            (new_start - onset).abs() < 1e-4,
+            "scene-2 start should snap to onset {onset}, got {new_start}",
+        );
+        // Total duration preserved.
+        assert!((sb_snapped.duration_secs - sb_plain.duration_secs).abs() < 1e-4);
+    }
+
+    #[test]
+    fn onsets_too_sparse_leaves_unmatched_scenes_alone() {
+        let src = r#"INT. ROOM - DAY
+
+She sits.
+
+INT. STREET - DAY
+
+Chaos.
+
+INT. BAR - NIGHT
+
+Loud.
+"#;
+        let s = parse(src).unwrap();
+        let v = baseline_velocity(20.0);
+        let sb_plain = plan_from_screenplay(&s, &v, "x.fountain", "v.json", 30, [1920, 1080]);
+        // Place a single onset near scene 1's boundary only.
+        let scene2_first = sb_plain.scenes[1].first_shot;
+        let onset = sb_plain.shots[scene2_first].start_secs + 0.05;
+        let sb_snapped = plan_from_screenplay_with_onsets(
+            &s,
+            &v,
+            "x.fountain",
+            "v.json",
+            30,
+            [1920, 1080],
+            Some(&[onset]),
+        );
+        // Scene-1→2 boundary should snap.
+        assert!(
+            (sb_snapped.shots[scene2_first].start_secs - onset).abs() < 1e-4,
+        );
+        // Scene-2→3 boundary should NOT have moved (no onset within tolerance).
+        let scene3_first = sb_plain.scenes[2].first_shot;
+        let plain_scene3_start = sb_plain.shots[scene3_first].start_secs;
+        let snapped_scene3_start = sb_snapped.shots[scene3_first].start_secs;
+        // The delta from scene-2 snap propagates to all scene-2 shots (which
+        // includes the establishing shot at scene_3.first_shot - 1? No —
+        // scene-3 has its own shots starting at scene3_first). Scene-3 shots
+        // are NOT shifted because we only shift shots inside the snapped
+        // scene's range. So scene-3 start equals plain scene-3 start.
+        assert!(
+            (snapped_scene3_start - plain_scene3_start).abs() < 1e-4,
+            "scene-3 should be untouched: plain={plain_scene3_start} snapped={snapped_scene3_start}",
+        );
     }
 
     #[test]

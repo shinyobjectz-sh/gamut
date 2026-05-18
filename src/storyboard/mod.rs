@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 pub mod plan;
 pub mod verify;
 
-pub use plan::plan_from_screenplay;
+pub use plan::{plan_from_screenplay, plan_from_screenplay_with_onsets};
 pub use verify::{verify_storyboard, StoryboardFinding, StoryboardLevel};
 
 /// Top-level storyboard. Holds refs to upstream artifacts (screenplay,
