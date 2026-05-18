@@ -893,6 +893,99 @@ enum ShotOp {
         #[arg(long)]
         pretty: bool,
     },
+    /// Surgical instruction-edit — preserve everything the model isn't
+    /// asked to touch, rewrite just the offending element. Use when
+    /// `verify-shot` flags one specific failure ("badge wrong color",
+    /// "BUY NWO misspelling") instead of re-rolling the whole frame.
+    /// Backed by Fal Flux Pro Kontext Max (~$0.04-0.08/call). The
+    /// `--region` flag bakes a coarse location hint into the instruction
+    /// text (Kontext Max is instruction-only — masks are accepted on
+    /// the wire but currently ignored).
+    Fix {
+        /// URL or local path to the source image. Local paths are
+        /// converted to `data:` URLs via the shared helper.
+        #[arg(long)]
+        input: String,
+        /// The edit instruction. End with "leave everything else
+        /// unchanged" — that phrase is load-bearing.
+        #[arg(long)]
+        instruction: String,
+        /// Optional region as `X,Y,W,H` in pixel coords. When set, a
+        /// location hint ("in the upper-right region of the image") is
+        /// appended to the instruction. The source's dimensions are
+        /// auto-detected when `--input` is a local path; pass
+        /// `--image-w` / `--image-h` for remote URLs.
+        #[arg(long, value_name = "X,Y,W,H")]
+        region: Option<String>,
+        /// Source image width (only needed when `--region` is given and
+        /// `--input` is a remote URL).
+        #[arg(long)]
+        image_w: Option<u32>,
+        /// Source image height (only needed when `--region` is given and
+        /// `--input` is a remote URL).
+        #[arg(long)]
+        image_h: Option<u32>,
+        /// Guidance scale (>= 1.0). Kontext default is provider-side.
+        #[arg(long)]
+        guidance: Option<f32>,
+        /// Inference steps (<= 50).
+        #[arg(long)]
+        steps: Option<u32>,
+        /// Random seed.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Backend. Currently `fal-flux-kontext-max`.
+        #[arg(long, default_value = "fal-flux-kontext-max")]
+        backend: String,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend permitted.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Optional destination path for the edited image.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// Chain surgical edits from a `verify-shot` report. Reads the
+    /// JSON, picks every `Fail` finding, converts each to a Kontext
+    /// instruction, applies them sequentially (output of N feeds the
+    /// input of N+1), and reports the per-step path + final image.
+    /// Does NOT re-run verify at the end — that's a separate call so
+    /// it can use a different backend/criteria set.
+    #[command(name = "fix-from-verify")]
+    FixFromVerify {
+        /// URL or local path to the source image.
+        #[arg(long)]
+        input: String,
+        /// Path to the JSON report produced by `gamut image verify-shot`.
+        #[arg(long = "verify-report")]
+        verify_report: PathBuf,
+        /// Backend. Currently `fal-flux-kontext-max`.
+        #[arg(long, default_value = "fal-flux-kontext-max")]
+        backend: String,
+        /// Emit the planned edit chain without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend (covers all chained edits combined).
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Optional destination for the final image.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
     /// Stock-footage search across cluster providers (Pexels primary,
     /// Pond5 fallback).
     Search {
@@ -2377,7 +2470,384 @@ fn run_shot(op: ShotOp) -> ExitCode {
                 }
             }
         }
+        ShotOp::Fix {
+            input,
+            instruction,
+            region,
+            image_w,
+            image_h,
+            guidance,
+            steps,
+            seed,
+            backend,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        } => run_shot_fix(
+            input, instruction, region, image_w, image_h, guidance, steps, seed, backend,
+            dry_run, max_cost, cache, out, pretty,
+        ),
+        ShotOp::FixFromVerify {
+            input,
+            verify_report,
+            backend,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        } => run_shot_fix_from_verify(
+            input,
+            verify_report,
+            backend,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        ),
     }
+}
+
+fn run_shot_fix(
+    input: String,
+    instruction: String,
+    region: Option<String>,
+    image_w: Option<u32>,
+    image_h: Option<u32>,
+    guidance: Option<f32>,
+    steps: Option<u32>,
+    seed: Option<u64>,
+    backend: String,
+    dry_run: bool,
+    max_cost: f32,
+    cache: PathBuf,
+    out: Option<PathBuf>,
+    pretty: bool,
+) -> ExitCode {
+    use gamut::backends::fal::{FalClient, FalKontextMaxAdapter};
+    use gamut::backends::image::{
+        region_to_instruction_hint, InstructionEditBackend, InstructionEditRequest,
+    };
+    use gamut::backends::{BackendError, RunMode};
+
+    let source_url = match image_arg_to_url(&input) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("shot fix --input: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let final_instruction = match region.as_deref() {
+        None => instruction,
+        Some(spec) => {
+            let bbox = match parse_bbox(spec) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("shot fix --region: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let (w, h) = match resolve_image_dims(&input, image_w, image_h) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("shot fix --region: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let hint = region_to_instruction_hint(bbox, w, h);
+            format!("{hint}, {instruction}")
+        }
+    };
+
+    let mut req = InstructionEditRequest::new(source_url, final_instruction);
+    req.guidance_scale = guidance;
+    req.num_inference_steps = steps;
+    req.seed = seed;
+
+    let mode = if dry_run {
+        RunMode::DryRun
+    } else {
+        RunMode::Live {
+            max_cost_usd: max_cost,
+        }
+    };
+
+    let outcome = match backend.as_str() {
+        "fal-flux-kontext-max" => {
+            let client = if dry_run {
+                FalClient::with_key("dry-run", &cache)
+            } else {
+                match FalClient::from_env(&cache) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("backend fal-flux-kontext-max: {e}");
+                        if let BackendError::MissingCredential(name) = &e {
+                            eprintln!("set {name} or pass --dry-run to preview.");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            };
+            FalKontextMaxAdapter::new(client).instruction_edit(&req, mode)
+        }
+        other => {
+            eprintln!("unknown --backend '{other}', want fal-flux-kontext-max");
+            return ExitCode::from(3);
+        }
+    };
+
+    match outcome {
+        Ok(outcome) => {
+            if let Some(dest) = out.as_ref() {
+                if outcome.response.image_bytes > 0 {
+                    if let Err(e) = std::fs::copy(&outcome.response.image_path, dest) {
+                        eprintln!(
+                            "copy {} → {}: {e}",
+                            outcome.response.image_path.display(),
+                            dest.display()
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let payload = serde_json::json!({
+                "mode": outcome.mode,
+                "provider": outcome.provider,
+                "request_hash": outcome.request_hash,
+                "cached": outcome.cached,
+                "cost_estimate_usd": outcome.cost_estimate_usd,
+                "instruction": req.instruction,
+                "result": outcome.response,
+            });
+            let formatted = if pretty {
+                serde_json::to_string_pretty(&payload)
+            } else {
+                serde_json::to_string(&payload)
+            };
+            println!(
+                "{}",
+                formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("shot fix: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_shot_fix_from_verify(
+    input: String,
+    verify_report: PathBuf,
+    backend: String,
+    dry_run: bool,
+    max_cost: f32,
+    cache: PathBuf,
+    out: Option<PathBuf>,
+    pretty: bool,
+) -> ExitCode {
+    use gamut::backends::fal::{FalClient, FalKontextMaxAdapter};
+    use gamut::backends::image::{
+        finding_to_kontext_instruction, Finding, InstructionEditBackend, InstructionEditRequest,
+        VisionVerifyResult,
+    };
+    use gamut::backends::{BackendError, RunMode};
+
+    let raw = match std::fs::read_to_string(&verify_report) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("shot fix-from-verify --verify-report: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let findings: Vec<Finding> = match parse_verify_findings(&raw) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("shot fix-from-verify: cannot decode report — {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let instructions: Vec<(String, String)> = findings
+        .iter()
+        .filter_map(|f| {
+            finding_to_kontext_instruction(f).map(|i| (f.criterion.clone(), i))
+        })
+        .collect();
+
+    if instructions.is_empty() {
+        let payload = serde_json::json!({
+            "mode": "skipped",
+            "reason": "no Fail findings in report",
+            "input": input,
+        });
+        let formatted = if pretty {
+            serde_json::to_string_pretty(&payload)
+        } else {
+            serde_json::to_string(&payload)
+        };
+        println!("{}", formatted.unwrap_or_default());
+        return ExitCode::SUCCESS;
+    }
+
+    let mode = if dry_run {
+        RunMode::DryRun
+    } else {
+        RunMode::Live {
+            max_cost_usd: max_cost,
+        }
+    };
+
+    if backend != "fal-flux-kontext-max" {
+        eprintln!("unknown --backend '{backend}', want fal-flux-kontext-max");
+        return ExitCode::from(3);
+    }
+
+    let client = if dry_run {
+        FalClient::with_key("dry-run", &cache)
+    } else {
+        match FalClient::from_env(&cache) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("backend fal-flux-kontext-max: {e}");
+                if let BackendError::MissingCredential(name) = &e {
+                    eprintln!("set {name} or pass --dry-run to preview.");
+                }
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let adapter = FalKontextMaxAdapter::new(client);
+
+    let mut current_source = match image_arg_to_url(&input) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("shot fix-from-verify --input: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut steps_out = Vec::with_capacity(instructions.len());
+    let mut final_path: Option<PathBuf> = None;
+    let mut total_cost = 0.0f32;
+
+    for (criterion, instr) in &instructions {
+        let mut req = InstructionEditRequest::new(current_source.clone(), instr.clone());
+        req.seed = None;
+        match adapter.instruction_edit(&req, mode) {
+            Ok(outcome) => {
+                total_cost += outcome.cost_estimate_usd;
+                let img_path = outcome.response.image_path.clone();
+                let next_source = if mode.is_live() && outcome.response.image_bytes > 0 {
+                    // Re-feed: convert the produced image (local cache
+                    // path) into a `data:` URL so the next call sees it.
+                    match image_arg_to_url(&img_path.to_string_lossy()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("shot fix-from-verify: chain {criterion}: {e}");
+                            return ExitCode::from(2);
+                        }
+                    }
+                } else {
+                    current_source.clone()
+                };
+                steps_out.push(serde_json::json!({
+                    "criterion": criterion,
+                    "instruction": instr,
+                    "provider": outcome.provider,
+                    "request_hash": outcome.request_hash,
+                    "cached": outcome.cached,
+                    "cost_estimate_usd": outcome.cost_estimate_usd,
+                    "image_path": img_path,
+                }));
+                final_path = Some(img_path);
+                current_source = next_source;
+            }
+            Err(e) => {
+                eprintln!("shot fix-from-verify: step '{criterion}' failed: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    if let (Some(dest), Some(src)) = (out.as_ref(), final_path.as_ref()) {
+        if src.exists() {
+            if let Err(e) = std::fs::copy(src, dest) {
+                eprintln!("copy {} → {}: {e}", src.display(), dest.display());
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let payload = serde_json::json!({
+        "mode": if dry_run { "dry-run" } else { "live" },
+        "input": input,
+        "steps": steps_out,
+        "step_count": instructions.len(),
+        "final_image": final_path,
+        "total_cost_estimate_usd": total_cost,
+    });
+    // Reference the type to keep the import live even in dry-run.
+    let _ = std::marker::PhantomData::<VisionVerifyResult>;
+    let formatted = if pretty {
+        serde_json::to_string_pretty(&payload)
+    } else {
+        serde_json::to_string(&payload)
+    };
+    println!(
+        "{}",
+        formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+    );
+    ExitCode::SUCCESS
+}
+
+/// Parse `Finding`s out of a verify-shot report. Accepts both the
+/// top-level `VisionVerifyResult` JSON and the wrapper shape emitted by
+/// `gamut image verify-shot` (which nests the result under a `result`
+/// key alongside `mode`, `provider`, etc).
+fn parse_verify_findings(raw: &str) -> Result<Vec<gamut::backends::image::Finding>, String> {
+    let v: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let candidate = v
+        .get("findings")
+        .or_else(|| v.get("result").and_then(|r| r.get("findings")))
+        .ok_or_else(|| "no `findings` array in report".to_string())?;
+    serde_json::from_value(candidate.clone()).map_err(|e| e.to_string())
+}
+
+/// Parse a `"X,Y,W,H"` bbox string into a `[u32; 4]`.
+fn parse_bbox(s: &str) -> Result<[u32; 4], String> {
+    let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(format!("expected X,Y,W,H (4 fields), got {}", parts.len()));
+    }
+    let mut out = [0u32; 4];
+    for (i, p) in parts.iter().enumerate() {
+        out[i] = p
+            .parse()
+            .map_err(|e| format!("field {i} '{p}' is not a u32: {e}"))?;
+    }
+    Ok(out)
+}
+
+/// Resolve source image dimensions for a region hint. Reads the image
+/// file when `input` is a local path; otherwise relies on
+/// `--image-w` / `--image-h`.
+fn resolve_image_dims(
+    input: &str,
+    image_w: Option<u32>,
+    image_h: Option<u32>,
+) -> Result<(u32, u32), String> {
+    if let (Some(w), Some(h)) = (image_w, image_h) {
+        return Ok((w, h));
+    }
+    if input.starts_with("http://") || input.starts_with("https://") || input.starts_with("data:") {
+        return Err("remote/data URL input — pass --image-w and --image-h".into());
+    }
+    let dyn_img = image::open(input).map_err(|e| format!("read {input}: {e}"))?;
+    Ok((dyn_img.width(), dyn_img.height()))
 }
 
 fn serialize_search(
