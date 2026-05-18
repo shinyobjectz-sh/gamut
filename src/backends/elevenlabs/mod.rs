@@ -16,8 +16,10 @@ use crate::backends::BackendError;
 use crate::backends::cache::AssetCache;
 use std::path::PathBuf;
 
+pub mod music;
 pub mod tts;
 
+pub use music::ElevenLabsMusicAdapter;
 pub use tts::ElevenLabsTtsAdapter;
 
 /// Env var the API key is read from.

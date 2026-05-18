@@ -229,9 +229,11 @@ enum Cmd {
         #[command(subcommand)]
         op: ImageOp,
     },
-    /// Music generation — reference-conditioned (MusicGen / Stable
-    /// Audio via Fal) and structured (Suno / Udio, planned). Closes
-    /// the velocity-curve loop end-to-end.
+    /// Music generation — reference-conditioned. Default backend is
+    /// `elevenlabs` (Merlin+Kobalt-licensed, commercial-safe). `udio`
+    /// is wired as an alternative (partnership tier). The legacy
+    /// `fal-musicgen` path is kept as DEPRECATED for experimentation
+    /// only — its output is not commercial-safe.
     Music {
         #[command(subcommand)]
         op: MusicOp,
@@ -537,8 +539,11 @@ enum MusicOp {
         /// both are set).
         #[arg(long)]
         bpm: Option<f32>,
-        /// Backend. Currently `fal-musicgen`.
-        #[arg(long, default_value = "fal-musicgen")]
+        /// Backend. `elevenlabs` (default, Merlin+Kobalt-licensed,
+        /// commercial-safe), `udio` (alternative; partnership tier,
+        /// live calls not yet wired), or `fal-musicgen` (DEPRECATED:
+        /// training-data litigation pending — not commercial-safe).
+        #[arg(long, default_value = "elevenlabs")]
         backend: String,
         /// Model variant override (e.g. `stereo-large`, `melody-large`).
         #[arg(long)]
@@ -1759,10 +1764,12 @@ fn shot_action_phrase(shot: &gamut::storyboard::Shot) -> String {
 }
 
 fn run_music(op: MusicOp) -> ExitCode {
+    use gamut::backends::elevenlabs::{ElevenLabsClient, ElevenLabsMusicAdapter};
     use gamut::backends::fal::{FalClient, FalMusicGenAdapter};
     use gamut::backends::music::{
         RefConditionedMusicGenBackend, RefConditionedMusicRequest,
     };
+    use gamut::backends::udio::UdioMusicAdapter;
     use gamut::backends::{BackendError, RunMode};
     use gamut::velocity::VelocityProfile;
     match op {
@@ -1831,7 +1838,38 @@ fn run_music(op: MusicOp) -> ExitCode {
             };
 
             let outcome = match backend.as_str() {
-                "fal-musicgen" => {
+                "elevenlabs" | "elevenlabs-music" => {
+                    let client = if dry_run {
+                        ElevenLabsClient::with_key("dry-run", &cache)
+                    } else {
+                        match ElevenLabsClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend elevenlabs: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!(
+                                        "set {name} or pass --dry-run to preview. \
+                                         Note: the key must carry the `music_generation` \
+                                         permission — TTS-only keys 401."
+                                    );
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = ElevenLabsMusicAdapter::new(client);
+                    adapter.generate(&req, mode)
+                }
+                "udio" => {
+                    let adapter = UdioMusicAdapter::new(&cache);
+                    adapter.generate(&req, mode)
+                }
+                "fal-musicgen" | "musicgen" => {
+                    eprintln!(
+                        "warning: --backend {backend} is DEPRECATED. MusicGen has pending \
+                         training-data litigation; output is not commercial-safe. Prefer \
+                         --backend elevenlabs (Merlin+Kobalt-licensed)."
+                    );
                     let client = if dry_run {
                         FalClient::with_key("dry-run", &cache)
                     } else {
@@ -1850,7 +1888,9 @@ fn run_music(op: MusicOp) -> ExitCode {
                     adapter.generate(&req, mode)
                 }
                 other => {
-                    eprintln!("unknown --backend '{other}', want fal-musicgen");
+                    eprintln!(
+                        "unknown --backend '{other}', want elevenlabs|udio|fal-musicgen"
+                    );
                     return ExitCode::from(3);
                 }
             };

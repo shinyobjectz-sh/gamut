@@ -42,6 +42,7 @@ pub mod pond5;
 pub mod roboflow;
 pub mod stock;
 pub mod tts;
+pub mod udio;
 pub mod util;
 pub mod video;
 
