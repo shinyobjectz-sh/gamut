@@ -471,8 +471,7 @@ enum ImageOp {
     /// Remove the background from an image. Returns a PNG with alpha.
     #[command(name = "bg-remove")]
     BgRemove {
-        /// URL or local path to the source image. Local paths must be
-        /// reachable by the backend; URLs are passed through directly.
+        /// URL or local path to the source image.
         image: String,
         /// Backend identifier. Currently `fal-birefnet`.
         #[arg(long, default_value = "fal-birefnet")]
@@ -486,12 +485,66 @@ enum ImageOp {
         /// Cache root.
         #[arg(long, default_value = ".gamut-cache")]
         cache: PathBuf,
-        /// Optional destination path. When set, the cached PNG is copied here.
+        /// Optional destination path.
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// Pretty-print the emitted JSON.
         #[arg(long)]
         pretty: bool,
+    },
+    /// Text-prompted segmentation — isolate the named subject from the
+    /// image. Use this instead of `bg-remove` when the source photo has
+    /// other people, watermarks, or cars that shouldn't be kept.
+    Isolate {
+        /// URL or local path to the source image. Must be a public URL
+        /// or a local path readable by the CLI (data: URLs not supported
+        /// for the source — pass `bg-remove` for that case).
+        image: String,
+        /// Text prompt naming what to keep (e.g. `"the car"`,
+        /// `"the watch"`, `"the person on the left"`).
+        #[arg(long)]
+        prompt: String,
+        /// Backend. Currently `fal-evf-sam`.
+        #[arg(long, default_value = "fal-evf-sam")]
+        backend: String,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend permitted.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Optional destination path.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// Pure-local composite: overlay an isolated foreground (with
+    /// alpha) on a background image, producing an RGBA PNG. No backend
+    /// call. Used as Step 3 of Path B: isolated subject + env plate
+    /// → composited frame, which then feeds into `gamut shot img2vid`.
+    Composite {
+        /// Foreground image (the isolated subject with alpha channel).
+        #[arg(long)]
+        foreground: PathBuf,
+        /// Background image (the environment plate).
+        #[arg(long)]
+        background: PathBuf,
+        /// Output PNG path.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Foreground scale relative to background height (0.0–1.0).
+        /// Default 0.7 (subject fills 70% of frame height).
+        #[arg(long, default_value_t = 0.7)]
+        scale: f32,
+        /// Vertical offset of the foreground's center as a fraction of
+        /// bg height. Default 0.55 (slightly below center for cars).
+        #[arg(long, default_value_t = 0.55)]
+        y_offset: f32,
     },
 }
 
@@ -571,6 +624,37 @@ enum ShotOp {
         #[arg(long, default_value = ".gamut-cache")]
         cache: PathBuf,
         /// Optional destination path for the rendered MP4.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// Text-to-image generation (`Txt2Img` cluster, Fal Flux Schnell).
+    /// Used for environment plates in Path B — the backdrop the
+    /// isolated subject gets composited over.
+    Still {
+        /// Generation prompt. Be specific about composition + lighting.
+        prompt: String,
+        /// Backend. Currently `fal-flux-schnell`.
+        #[arg(long, default_value = "fal-flux-schnell")]
+        backend: String,
+        /// Image-size hint (`landscape_16_9`, `square_hd`, `portrait_4_3`).
+        #[arg(long, default_value = "landscape_16_9")]
+        image_size: String,
+        /// Random seed.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend.
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Optional destination path for the JPG.
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// Pretty-print the emitted JSON.
@@ -843,10 +927,112 @@ fn run_music(op: MusicOp) -> ExitCode {
 }
 
 fn run_image(op: ImageOp) -> ExitCode {
-    use gamut::backends::fal::{FalBirefnetAdapter, FalClient};
-    use gamut::backends::image::{BgRemoveBackend, BgRemoveRequest};
+    use gamut::backends::fal::{FalBirefnetAdapter, FalClient, FalEvfSamAdapter};
+    use gamut::backends::image::{
+        compose, BgRemoveBackend, BgRemoveRequest, SegmentByTextBackend, SegmentByTextRequest,
+    };
     use gamut::backends::{BackendError, RunMode};
     match op {
+        ImageOp::Composite {
+            foreground,
+            background,
+            out,
+            scale,
+            y_offset,
+        } => match compose::composite_over(&foreground, &background, &out, scale, y_offset) {
+            Ok((w, h)) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "out": out.display().to_string(),
+                        "width": w,
+                        "height": h,
+                    })
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("image composite: {e}");
+                ExitCode::from(2)
+            }
+        },
+        ImageOp::Isolate {
+            image,
+            prompt,
+            backend,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        } => {
+            let req = SegmentByTextRequest::new(image, prompt);
+            let mode = if dry_run {
+                RunMode::DryRun
+            } else {
+                RunMode::Live { max_cost_usd: max_cost }
+            };
+            let outcome = match backend.as_str() {
+                "fal-evf-sam" => {
+                    let client = if dry_run {
+                        FalClient::with_key("dry-run", &cache)
+                    } else {
+                        match FalClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend fal-evf-sam: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = FalEvfSamAdapter::new(client);
+                    adapter.segment(&req, mode)
+                }
+                other => {
+                    eprintln!("unknown --backend '{other}', want fal-evf-sam");
+                    return ExitCode::from(3);
+                }
+            };
+            match outcome {
+                Ok(outcome) => {
+                    if let Some(dest) = out.as_ref() {
+                        if outcome.response.image_bytes > 0 {
+                            if let Err(e) = std::fs::copy(&outcome.response.image_path, dest) {
+                                eprintln!(
+                                    "copy {} → {}: {e}",
+                                    outcome.response.image_path.display(),
+                                    dest.display()
+                                );
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    let payload = serde_json::json!({
+                        "mode": outcome.mode,
+                        "provider": outcome.provider,
+                        "request_hash": outcome.request_hash,
+                        "cached": outcome.cached,
+                        "cost_estimate_usd": outcome.cost_estimate_usd,
+                        "result": outcome.response,
+                    });
+                    let formatted = if pretty {
+                        serde_json::to_string_pretty(&payload)
+                    } else {
+                        serde_json::to_string(&payload)
+                    };
+                    println!("{}", formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#)));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("image isolate: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         ImageOp::BgRemove {
             image,
             backend,
@@ -1054,7 +1240,8 @@ fn run_dialogue(op: DialogueOp) -> ExitCode {
 }
 
 fn run_shot(op: ShotOp) -> ExitCode {
-    use gamut::backends::fal::{FalClient, FalWanI2vAdapter, FalWanT2vAdapter};
+    use gamut::backends::fal::{FalClient, FalFluxSchnellAdapter, FalWanI2vAdapter, FalWanT2vAdapter};
+    use gamut::backends::image::{Txt2ImgBackend, Txt2ImgRequest};
     use gamut::backends::pexels::PexelsAdapter;
     use gamut::backends::pond5::Pond5Adapter;
     use gamut::backends::stock::{Orientation, StockSearchBackend, StockSearchRequest};
@@ -1237,6 +1424,85 @@ fn run_shot(op: ShotOp) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("shot img2vid: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        ShotOp::Still {
+            prompt,
+            backend,
+            image_size,
+            seed,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        } => {
+            let mut req = Txt2ImgRequest::new(prompt);
+            req.image_size = image_size;
+            req.seed = seed;
+            let mode = if dry_run {
+                RunMode::DryRun
+            } else {
+                RunMode::Live { max_cost_usd: max_cost }
+            };
+            let outcome = match backend.as_str() {
+                "fal-flux-schnell" => {
+                    let client = if dry_run {
+                        FalClient::with_key("dry-run", &cache)
+                    } else {
+                        match FalClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend fal-flux-schnell: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = FalFluxSchnellAdapter::new(client);
+                    adapter.generate(&req, mode)
+                }
+                other => {
+                    eprintln!("unknown --backend '{other}', want fal-flux-schnell");
+                    return ExitCode::from(3);
+                }
+            };
+            match outcome {
+                Ok(outcome) => {
+                    if let Some(dest) = out.as_ref() {
+                        if outcome.response.image_bytes > 0 {
+                            if let Err(e) = std::fs::copy(&outcome.response.image_path, dest) {
+                                eprintln!(
+                                    "copy {} → {}: {e}",
+                                    outcome.response.image_path.display(),
+                                    dest.display()
+                                );
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    let payload = serde_json::json!({
+                        "mode": outcome.mode,
+                        "provider": outcome.provider,
+                        "request_hash": outcome.request_hash,
+                        "cached": outcome.cached,
+                        "cost_estimate_usd": outcome.cost_estimate_usd,
+                        "result": outcome.response,
+                    });
+                    let formatted = if pretty {
+                        serde_json::to_string_pretty(&payload)
+                    } else {
+                        serde_json::to_string(&payload)
+                    };
+                    println!("{}", formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#)));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("shot still: {e}");
                     ExitCode::from(2)
                 }
             }
