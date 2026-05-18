@@ -1083,6 +1083,78 @@ enum ShotOp {
         #[arg(long)]
         pretty: bool,
     },
+    /// Face-crop refine paste-back — the HelloRob template for making
+    /// human faces stop looking plastic. Detects the face, crops it
+    /// with padding, runs it through low-denoise img2img (0.15-0.25),
+    /// dilates + blurs a face-shaped mask, and alpha-composites the
+    /// refined crop back onto the original. ComfyUI workflow audit
+    /// flagged this as the single most-cited heavyweight quality
+    /// pattern. ~$0.04 per face on the default backends.
+    ///
+    /// Skips silently (emits the input unchanged) when no face is
+    /// detected at or above `--min-confidence`.
+    #[command(name = "refine-face")]
+    RefineFace {
+        /// URL or local path to the source image. Local paths are
+        /// converted to `data:` URLs via the shared helper (refine
+        /// pass) but the face detector requires an `https://` URL,
+        /// so local-path callers are routed through a public upload
+        /// in a follow-up (wb-f2ul/B3.next). Today, pass a URL.
+        #[arg(value_name = "INPUT")]
+        input: String,
+        /// Face-detector backend.
+        #[arg(long, default_value = "roboflow-face-detection-mik1i")]
+        detector: String,
+        /// Refine-pass backend.
+        #[arg(long, default_value = "fal-flux-dev-img2img")]
+        refiner: String,
+        /// Denoise strength for the refine pass (0.15-0.25 keeps
+        /// identity; higher starts to re-roll the face).
+        #[arg(long, default_value_t = 0.2)]
+        refine_strength: f32,
+        /// Refine-pass prompt — describes the source content. Default
+        /// is the HelloRob-style portrait clause.
+        #[arg(
+            long,
+            default_value = "portrait of a person, detailed skin texture, natural lighting, photorealistic"
+        )]
+        refine_prompt: String,
+        /// Padding fraction added to each side of the detected face
+        /// before refining (so the model sees a little surrounding
+        /// context). `0.15` = 15% on each side.
+        #[arg(long, default_value_t = 0.15)]
+        pad: f32,
+        /// Mask-grow radius in pixels (dilates the face-shaped alpha
+        /// before blurring).
+        #[arg(long, default_value_t = 10)]
+        mask_grow: u32,
+        /// Mask blur sigma in pixels (Gaussian σ of the soft fade).
+        #[arg(long, default_value_t = 6.0)]
+        mask_blur: f32,
+        /// Minimum face-detection confidence — faces scoring below
+        /// this are ignored.
+        #[arg(long, default_value_t = 0.5)]
+        min_confidence: f32,
+        /// Random seed for the refine pass.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Emit the planned pipeline without hitting any API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum USD spend (covers detect + every per-face refine).
+        #[arg(long, default_value_t = 0.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Output path for the composited PNG. Required when not a
+        /// dry-run.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
     /// Final-pass upscale — the single largest perceived-quality lever
     /// in the production pipeline (ComfyUI workflow audit, 6/15
     /// surveyed workflows include one). Routes by input extension:
@@ -2682,7 +2754,283 @@ fn run_shot(op: ShotOp) -> ExitCode {
             out,
             pretty,
         } => run_shot_upscale(input, model, target, dry_run, max_cost, cache, out, pretty),
+        ShotOp::RefineFace {
+            input,
+            detector,
+            refiner,
+            refine_strength,
+            refine_prompt,
+            pad,
+            mask_grow,
+            mask_blur,
+            min_confidence,
+            seed,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        } => run_shot_refine_face(RefineFaceArgs {
+            input,
+            detector,
+            refiner,
+            refine_strength,
+            refine_prompt,
+            pad,
+            mask_grow,
+            mask_blur,
+            min_confidence,
+            seed,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        }),
     }
+}
+
+/// Argument bundle for `run_shot_refine_face`. Keeps the handler
+/// signature out of clippy's `too_many_arguments` cone — the CLI
+/// surfaces fifteen knobs, all useful.
+struct RefineFaceArgs {
+    input: String,
+    detector: String,
+    refiner: String,
+    refine_strength: f32,
+    refine_prompt: String,
+    pad: f32,
+    mask_grow: u32,
+    mask_blur: f32,
+    min_confidence: f32,
+    seed: Option<u64>,
+    dry_run: bool,
+    max_cost: f32,
+    cache: PathBuf,
+    out: Option<PathBuf>,
+    pretty: bool,
+}
+
+fn run_shot_refine_face(a: RefineFaceArgs) -> ExitCode {
+    use gamut::backends::cache::AssetCache;
+    use gamut::backends::fal::{FalClient, FalFluxDevImg2ImgAdapter};
+    use gamut::backends::image::{
+        FaceDetectBackend, FaceDetectRequest, LowDenoiseImg2ImgBackend,
+        LowDenoiseImg2ImgRequest,
+    };
+    use gamut::backends::roboflow::RoboflowFaceDetectAdapter;
+    use gamut::backends::{BackendError, RunMode};
+    use gamut::image_analysis::face_refine::{build_face_mask, crop_with_padding, paste_back};
+
+    if a.detector != "roboflow-face-detection-mik1i" {
+        eprintln!(
+            "shot refine-face: unknown --detector '{}' (want roboflow-face-detection-mik1i)",
+            a.detector
+        );
+        return ExitCode::from(3);
+    }
+    if a.refiner != "fal-flux-dev-img2img" {
+        eprintln!(
+            "shot refine-face: unknown --refiner '{}' (want fal-flux-dev-img2img)",
+            a.refiner
+        );
+        return ExitCode::from(3);
+    }
+
+    let source_url = match image_arg_to_url(&a.input) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("shot refine-face: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if source_url.starts_with("data:") && !a.dry_run {
+        eprintln!(
+            "shot refine-face: face detector requires an https:// URL — local-path input \
+             support requires a public-upload helper (tracked separately). Pass a URL instead."
+        );
+        return ExitCode::from(2);
+    }
+
+    let mode = if a.dry_run {
+        RunMode::DryRun
+    } else {
+        RunMode::Live {
+            max_cost_usd: a.max_cost,
+        }
+    };
+
+    // 1. Detect.
+    let detect_cache = AssetCache::new(&a.cache);
+    let detector = if a.dry_run {
+        RoboflowFaceDetectAdapter::with_key("dry-run", detect_cache)
+    } else {
+        match RoboflowFaceDetectAdapter::from_env(detect_cache) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("shot refine-face: detector: {e}");
+                if let BackendError::MissingCredential(name) = &e {
+                    eprintln!("set {name} or pass --dry-run.");
+                }
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let detect_req = FaceDetectRequest::new(&source_url).with_min_confidence(a.min_confidence);
+    let detect_out = match detector.detect_faces(&detect_req, mode) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("shot refine-face: detect: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let detections = detect_out.response.detections.clone();
+    let no_face = detections.is_empty();
+
+    // 2. Refine each detected face (skip silently when none).
+    let refiner_client = if a.dry_run {
+        FalClient::with_key("dry-run", &a.cache)
+    } else {
+        match FalClient::from_env(&a.cache) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("shot refine-face: refiner: {e}");
+                if let BackendError::MissingCredential(name) = &e {
+                    eprintln!("set {name} or pass --dry-run.");
+                }
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let refiner = FalFluxDevImg2ImgAdapter::new(refiner_client);
+
+    let mut steps: Vec<serde_json::Value> = Vec::new();
+    let mut final_path: Option<PathBuf> = None;
+
+    if !a.dry_run && !no_face {
+        // Load the original once.
+        let original_bytes = match download_or_read(&source_url) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("shot refine-face: fetch source: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let mut working = match image::load_from_memory(&original_bytes) {
+            Ok(img) => img,
+            Err(e) => {
+                eprintln!("shot refine-face: decode source: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        for (i, det) in detections.iter().enumerate() {
+            let (crop_img, padded_bbox) = crop_with_padding(&working, det.bbox, a.pad);
+            let (cw, ch) = image::GenericImageView::dimensions(&crop_img);
+            // Stash the crop on disk so the refiner can read it back —
+            // Fal needs a URL or a data: URL, so we encode inline.
+            let mut crop_png: Vec<u8> = Vec::new();
+            if let Err(e) = crop_img.write_to(
+                &mut std::io::Cursor::new(&mut crop_png),
+                image::ImageFormat::Png,
+            ) {
+                eprintln!("shot refine-face: encode crop: {e}");
+                return ExitCode::from(2);
+            }
+            let b64 = gamut::backends::util::base64_encode(&crop_png);
+            let crop_url = format!("data:image/png;base64,{b64}");
+            let refine_req = LowDenoiseImg2ImgRequest {
+                image_url: crop_url,
+                prompt: a.refine_prompt.clone(),
+                strength: a.refine_strength,
+                num_inference_steps: None,
+                seed: a.seed,
+            };
+            let refine_out = match refiner.refine(&refine_req, mode) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("shot refine-face: refine face #{i}: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let refined_img = match image::open(&refine_out.response.image_path) {
+                Ok(img) => img,
+                Err(e) => {
+                    eprintln!("shot refine-face: decode refined: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let mask = build_face_mask(cw, ch, a.mask_grow, a.mask_blur);
+            working = paste_back(working, refined_img, padded_bbox, mask);
+            steps.push(serde_json::json!({
+                "face_index": i,
+                "bbox": det.bbox,
+                "padded_bbox": padded_bbox,
+                "confidence": det.confidence,
+                "refine": {
+                    "provider": refine_out.provider,
+                    "cached": refine_out.cached,
+                    "request_hash": refine_out.request_hash,
+                    "cost_estimate_usd": refine_out.cost_estimate_usd,
+                }
+            }));
+        }
+        if let Some(dest) = a.out.as_ref() {
+            if let Err(e) = working.save(dest) {
+                eprintln!("shot refine-face: write {}: {e}", dest.display());
+                return ExitCode::from(2);
+            }
+            final_path = Some(dest.clone());
+        }
+    }
+
+    let payload = serde_json::json!({
+        "mode": detect_out.mode,
+        "detect": {
+            "provider": detect_out.provider,
+            "request_hash": detect_out.request_hash,
+            "cached": detect_out.cached,
+            "cost_estimate_usd": detect_out.cost_estimate_usd,
+            "image_width": detect_out.response.image_width,
+            "image_height": detect_out.response.image_height,
+            "detections": detect_out.response.detections,
+        },
+        "skipped": no_face,
+        "steps": steps,
+        "output_path": final_path.as_ref().map(|p| p.display().to_string()),
+    });
+    let formatted = if a.pretty {
+        serde_json::to_string_pretty(&payload)
+    } else {
+        serde_json::to_string(&payload)
+    };
+    println!(
+        "{}",
+        formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+    );
+    if no_face {
+        eprintln!("shot refine-face: no face detected at min-confidence={}, returning input unchanged.", a.min_confidence);
+    }
+    ExitCode::SUCCESS
+}
+
+/// Fetch bytes from an `https://` URL, or read them from a local
+/// `data:` URL or file path. Used by the face-refine handler to pull
+/// the original image so it can run the in-memory crop / paste-back.
+fn download_or_read(url: &str) -> Result<Vec<u8>, String> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let comma = rest.find(',').ok_or_else(|| "malformed data: URL".to_string())?;
+        let payload = &rest[comma + 1..];
+        return gamut::backends::util::base64_decode(payload)
+            .map_err(|e| format!("decode data: URL: {e}"));
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let resp = ureq::get(url).call().map_err(|e| e.to_string())?;
+        let mut buf = Vec::with_capacity(64 * 1024);
+        std::io::Read::read_to_end(&mut resp.into_reader(), &mut buf)
+            .map_err(|e| format!("read body: {e}"))?;
+        return Ok(buf);
+    }
+    std::fs::read(url).map_err(|e| format!("read {url}: {e}"))
 }
 
 /// Which adapter the CLI's `auto` mode picks for a given input path.

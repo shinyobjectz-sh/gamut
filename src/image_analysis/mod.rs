@@ -16,6 +16,7 @@
 //!   region + color; suggests a scrim if below threshold.
 
 pub mod contrast;
+pub mod face_refine;
 pub mod negative_space;
 pub mod ocr;
 pub mod saliency;

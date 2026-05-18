@@ -44,6 +44,17 @@ pub const CLUSTER_OCR: &str = "image_ocr";
 /// Used in cache keys.
 pub const CLUSTER_INSTRUCTION_EDIT: &str = "instruction-edit";
 
+/// Cluster identifier for face detection (yolov8-shaped bbox detectors).
+/// Used in cache keys for the Roboflow `face-detection-mik1i` adapter
+/// and any future drop-in replacements.
+pub const CLUSTER_FACE_DETECT: &str = "image_face_detect";
+
+/// Cluster identifier for low-denoise img2img refinement — the inner
+/// step of the face-refine paste-back pipeline (HelloRob template).
+/// Distinct from `CLUSTER_INSTRUCTION_EDIT` because the knob that matters
+/// here is `strength` (the denoise fraction), not a free-form instruction.
+pub const CLUSTER_LOW_DENOISE_IMG2IMG: &str = "image_low_denoise_img2img";
+
 /// Cluster identifier for final-pass image upscale (single still polish —
 /// SUPIR, clarity, ESRGAN-family).
 pub const CLUSTER_UPSCALE_IMAGE: &str = "image_upscale";
@@ -737,6 +748,136 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     dot / (na.sqrt() * nb.sqrt())
 }
 
+/// Face-detection request — locate every face in one image and return
+/// its bounding box plus the model's confidence. Powers the
+/// face-crop refine paste-back pipeline (HelloRob template — the
+/// "make human faces stop looking plastic" step).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FaceDetectRequest {
+    /// Image URL — `https://…` or a `data:` URL. Local-path callers
+    /// route through `image_arg_to_url` first.
+    pub image_url: String,
+    /// Minimum confidence threshold in `[0.0, 1.0]`. Detections below
+    /// this are dropped. The adapter forwards this to provider-side
+    /// filtering when possible and re-checks locally so the contract
+    /// is uniform.
+    pub min_confidence: f32,
+}
+
+impl FaceDetectRequest {
+    /// Build a request with a sensible default threshold (`0.5`).
+    pub fn new(image_url: impl Into<String>) -> Self {
+        Self {
+            image_url: image_url.into(),
+            min_confidence: 0.5,
+        }
+    }
+
+    /// Builder-style — override the minimum confidence.
+    pub fn with_min_confidence(mut self, conf: f32) -> Self {
+        self.min_confidence = conf;
+        self
+    }
+}
+
+/// One face detection — bbox in original-image pixel coordinates plus
+/// the provider's confidence score.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct FaceDetection {
+    /// `[x, y, w, h]` in pixels, top-left origin. Always clamped into
+    /// image bounds by the adapter.
+    pub bbox: [u32; 4],
+    /// Confidence in `[0.0, 1.0]`. Higher is more confident.
+    pub confidence: f32,
+}
+
+/// Face-detection call result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FaceDetectResult {
+    /// Provider id (`roboflow-face-detection-mik1i`).
+    pub provider: String,
+    /// Source image dimensions in pixels — adapters echo these back so
+    /// downstream crop math doesn't have to re-open the original to
+    /// check bounds.
+    pub image_width: u32,
+    /// Source image height.
+    pub image_height: u32,
+    /// Detections sorted by descending confidence. May be empty when
+    /// no faces clear `min_confidence`.
+    pub detections: Vec<FaceDetection>,
+}
+
+/// Cluster trait shared by every face-detection adapter.
+pub trait FaceDetectBackend {
+    /// Provider name.
+    fn name(&self) -> &'static str;
+    /// Cost estimate.
+    fn estimate_cost(&self, request: &FaceDetectRequest) -> CostEstimate;
+    /// Run face detection. Returns bboxes + confidences.
+    fn detect_faces(
+        &self,
+        request: &FaceDetectRequest,
+        mode: RunMode,
+    ) -> Result<BackendCallOutcome<FaceDetectResult>, BackendError>;
+}
+
+/// Low-denoise img2img request — runs an existing image back through a
+/// diffusion model at low `strength` (typically 0.15-0.25) so the
+/// identity is preserved but skin micro-detail, hair edges, and eye
+/// catchlights are restored. The inner step of the face-refine
+/// paste-back pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LowDenoiseImg2ImgRequest {
+    /// Source image URL or `data:` URL.
+    pub image_url: String,
+    /// Generation prompt — describe what the input contains, not what
+    /// you want it to change into. For face-refine this is typically
+    /// `"portrait of a person, detailed skin texture, natural lighting"`.
+    pub prompt: String,
+    /// Denoise fraction in `[0.0, 1.0]`. The whole point of this trait
+    /// is that the value here is *low* — `0.2` keeps identity intact,
+    /// `0.5+` starts re-rolling the face entirely.
+    pub strength: f32,
+    /// Optional inference-step count. Provider clamps to its supported
+    /// range; `None` lets the provider choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_inference_steps: Option<u32>,
+    /// Random seed for reproducibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+}
+
+impl LowDenoiseImg2ImgRequest {
+    /// Build a minimum-viable request.
+    pub fn new(
+        image_url: impl Into<String>,
+        prompt: impl Into<String>,
+        strength: f32,
+    ) -> Self {
+        Self {
+            image_url: image_url.into(),
+            prompt: prompt.into(),
+            strength,
+            num_inference_steps: None,
+            seed: None,
+        }
+    }
+}
+
+/// Cluster trait shared by every low-denoise img2img adapter.
+pub trait LowDenoiseImg2ImgBackend {
+    /// Provider name.
+    fn name(&self) -> &'static str;
+    /// Cost estimate.
+    fn estimate_cost(&self, request: &LowDenoiseImg2ImgRequest) -> CostEstimate;
+    /// Run the refine pass. Returns the refined image on disk.
+    fn refine(
+        &self,
+        request: &LowDenoiseImg2ImgRequest,
+        mode: RunMode,
+    ) -> Result<BackendCallOutcome<ImageResult>, BackendError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -919,5 +1060,45 @@ mod tests {
         assert_eq!(back.source_image_url, "https://x/y.png");
         assert!(back.instruction.starts_with("replace red can"));
         assert!(back.mask_url.is_none());
+    }
+
+    #[test]
+    fn face_detect_request_round_trips() {
+        let req = FaceDetectRequest::new("https://x/y.png").with_min_confidence(0.7);
+        let json = serde_json::to_string(&req).unwrap();
+        let back: FaceDetectRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.image_url, "https://x/y.png");
+        assert!((back.min_confidence - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn face_detect_result_round_trips() {
+        let r = FaceDetectResult {
+            provider: "roboflow-face-detection-mik1i".into(),
+            image_width: 400,
+            image_height: 352,
+            detections: vec![FaceDetection {
+                bbox: [130, 8, 141, 212],
+                confidence: 0.89,
+            }],
+        };
+        let json = serde_json::to_string(&r).unwrap();
+        let back: FaceDetectResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.detections.len(), 1);
+        assert_eq!(back.detections[0].bbox, [130, 8, 141, 212]);
+    }
+
+    #[test]
+    fn low_denoise_img2img_request_round_trips() {
+        let req = LowDenoiseImg2ImgRequest::new(
+            "https://x/y.png",
+            "portrait of a person, detailed skin texture",
+            0.2,
+        );
+        let json = serde_json::to_string(&req).unwrap();
+        let back: LowDenoiseImg2ImgRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.image_url, "https://x/y.png");
+        assert!((back.strength - 0.2).abs() < 1e-6);
+        assert!(back.num_inference_steps.is_none());
     }
 }
