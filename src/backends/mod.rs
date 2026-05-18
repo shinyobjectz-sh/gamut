@@ -32,6 +32,8 @@ use thiserror::Error;
 
 pub mod cache;
 pub mod elevenlabs;
+pub mod fal;
+pub mod music;
 pub mod pexels;
 pub mod pond5;
 pub mod stock;
