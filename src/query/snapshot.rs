@@ -14,10 +14,8 @@
 //!     today — wb-b53k — so we compute the "spec-correct" cumulative
 //!     transform here for queries that want to compare against painter output)
 
-use crate::motion::{MotionScene, PropertyName};
 use crate::render::load_html_with_base;
-use crate::render_offline::{Composition, MotionKind, MotionSpec, SceneSpec};
-use animato::Easing;
+use crate::render_offline::{Composition, SceneSpec};
 use blitz_dom::{BaseDocument, Node};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
@@ -207,8 +205,8 @@ impl FrameSnapshot {
             .find(|n| n.element_id.as_deref() == Some(element_id))
     }
 
-    /// Resolve any selector currently supported by [`crate::motion::resolve_selector`]
-    /// (today: `#id` only). Returns all matching nodes in document order.
+    /// Resolve a selector to all matching nodes in document order. Today
+    /// only `#id` selectors are supported.
     pub fn select(&self, selector: &str) -> Vec<&NodeSnapshot> {
         let trimmed = selector.trim();
         if !trimmed.starts_with('#') {
@@ -241,32 +239,13 @@ fn capture_scene(
         .map(|u| u.to_string());
     let mut doc = load_html_with_base(&html, width, height, base_url);
 
-    // Apply motion bindings + tick to the requested time.
-    let mut motion = MotionScene::new();
-    for m in &scene.motion {
-        bind_motion(&mut motion, doc.as_ref(), m);
-    }
-    motion.tick(local_t_secs, doc.as_mut());
-    doc.as_mut().resolve(0.0);
+    doc.as_mut().resolve(local_t_secs as f64);
 
     let base = doc.as_ref();
     let root = base.root_element();
     let mut out = Vec::new();
     walk_node(base, root.id, None, 1.0, "", &mut out);
     out
-}
-
-fn bind_motion(motion: &mut MotionScene, doc: &BaseDocument, spec: &MotionSpec) {
-    let easing: Easing = spec.easing.clone();
-    let props: Vec<(PropertyName, f32)> = spec.props.clone();
-    match spec.kind {
-        MotionKind::From => {
-            motion.from(doc, &spec.selector, &props, spec.duration_secs, easing, spec.start_at_secs);
-        }
-        MotionKind::To => {
-            motion.to(doc, &spec.selector, &props, spec.duration_secs, easing, spec.start_at_secs);
-        }
-    }
 }
 
 /// Depth-first walk; captures the layout-space bbox, cumulative opacity, and

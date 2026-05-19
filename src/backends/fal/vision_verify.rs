@@ -5,9 +5,13 @@
 //! catch identity drift, bystanders, watermarks, anatomical errors —
 //! anything the brief said should/shouldn't be in frame.
 //!
-//! Default routed model: `google/gemini-2.5-flash-lite` (cheap, fast,
-//! reliably structured on numbered criteria). Override via `VLM_MODEL`
-//! env var when probing another routed model.
+//! Default routed model: `google/gemini-3-pro` — per May-2026 SOTA
+//! research (Video-MME 78.2 vs next-best 71.4, the largest vision gap
+//! of any frontier model). Accuracy matters more than cost at the
+//! verify gate: a false PASS at $0.01 lets through a re-render at
+//! $0.20+, so it's cheaper overall to spend more per check. Cost-
+//! sensitive callers (or experimentation) can drop to flash-lite via
+//! the `VLM_MODEL` env override.
 //!
 //! Wire format:
 //! ```text
@@ -36,14 +40,17 @@ pub const PROVIDER: &str = "fal-vision-verify";
 /// Fal model path (the router).
 pub const MODEL_PATH: &str = "fal-ai/any-llm/vision";
 
-/// Default routed VLM. Cheap + structured-output-friendly.
-pub const DEFAULT_VLM: &str = "google/gemini-2.5-flash-lite";
+/// Default routed VLM — Gemini 3 Pro. Highest Video-MME score among
+/// frontier models (78.2, May-2026 SOTA). Set `VLM_MODEL=google/gemini-2.5-flash-lite`
+/// for a ~5x cheaper, less-accurate fallback.
+pub const DEFAULT_VLM: &str = "google/gemini-3-pro";
 
 /// Env var to override the routed model.
 pub const VLM_MODEL_ENV: &str = "VLM_MODEL";
 
-/// Per-call cost estimate (USD). Conservative.
-pub const PRICE_PER_CALL_USD: f32 = 0.01;
+/// Per-call cost estimate (USD). Conservative — Gemini 3 Pro on
+/// fal-ai/any-llm/vision runs ~$0.02–0.04 per image-grading call.
+pub const PRICE_PER_CALL_USD: f32 = 0.03;
 
 /// Fal vision-verify adapter.
 #[derive(Debug, Clone)]
@@ -415,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn cost_estimate_is_one_cent() {
+    fn cost_estimate_matches_price_per_call() {
         let client = FalClient::with_key("id:secret", fresh_cache());
         let adapter = FalVisionVerifyAdapter::new(client);
         let req = VisionVerifyRequest::new("https://example.com/x.jpg", vec!["a".into()]);

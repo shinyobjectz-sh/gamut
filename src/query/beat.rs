@@ -2,7 +2,7 @@
 //!
 //! Detects onsets in an audio file via spectral-flux (the
 //! standard textbook algorithm), then for every composition event the
-//! caller cares about (scene start, motion start_at, audio cue start), it
+//! caller cares about (scene start, audio cue start), it
 //! reports the alignment delta to the nearest detected onset in ms.
 //!
 //! Pure Rust: symphonia decodes, `rustfft` runs the STFT. No librosa, no
@@ -17,7 +17,7 @@ use std::path::Path;
 /// One declared event in the composition's timeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompositionEvent {
-    /// Stable label like `scene-0-start`, `motion-0-0`, `audio-music-start`.
+    /// Stable label like `scene-0-start`, `audio-music-start`.
     pub name: String,
     /// Time in milliseconds from the composition's start.
     pub time_ms: u32,
@@ -114,8 +114,8 @@ pub fn check(
     })
 }
 
-/// Derive timeline events from a composition. Each scene boundary, each
-/// motion `start_at`, and each audio-cue start becomes one labeled event.
+/// Derive timeline events from a composition. Each scene boundary and each
+/// audio-cue start becomes one labeled event.
 pub fn events_from_composition(comp: &Composition) -> Vec<CompositionEvent> {
     let mut out = Vec::new();
     let fps = comp.fps as f32;
@@ -125,13 +125,6 @@ pub fn events_from_composition(comp: &Composition) -> Vec<CompositionEvent> {
             name: format!("scene-{i}-start"),
             time_ms: scene_start_ms,
         });
-        for (j, m) in scene.motion.iter().enumerate() {
-            let m_ms = scene_start_ms + (m.start_at_secs * 1000.0) as u32;
-            out.push(CompositionEvent {
-                name: format!("scene-{i}-motion-{j}"),
-                time_ms: m_ms,
-            });
-        }
     }
     for cue in &comp.audio_cues {
         // Skip cues that are background-music-shaped (long, fade-in, low

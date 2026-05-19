@@ -28,6 +28,7 @@
 pub mod backend;
 pub mod brief;
 pub mod creative_director;
+pub mod grader;
 pub mod prompts;
 
 pub use backend::{
@@ -37,4 +38,5 @@ pub use backend::{
 pub use creative_director::{
     synthesize_shot_attributes, DirectorRequest, LlmBackend, ShotSkeleton,
 };
+pub use grader::{mutate_prompt, GraderError, GraderRequest, GraderResult};
 pub use prompts::{build_retry_prompt, build_user_prompt, SYSTEM_PROMPT};

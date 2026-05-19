@@ -2,7 +2,6 @@
 //!
 //! Structural checks (fast, no rendering):
 //! - Scene HTML files exist + parse.
-//! - Each motion selector resolves to ≥1 element in its scene's DOM.
 //! - Audio asset paths exist.
 //! - No scene overflows the composition duration.
 //!
@@ -12,9 +11,8 @@
 //! - Audio cues open successfully via symphonia.
 
 use crate::audio::decoder::DecodedAudio;
-use crate::motion::resolve_selector;
 use crate::render::{load_html_with_base, render_document_to_rgba};
-use crate::render_offline::{Composition, MotionKind, SceneSpec};
+use crate::render_offline::{Composition, SceneSpec};
 use std::path::{Path, PathBuf};
 
 /// One verification finding — a single issue (warning or error) about the
@@ -125,40 +123,6 @@ fn verify_scene(
     let base_url = url::Url::from_file_path(&absolute).ok().map(|u| u.to_string());
     let mut doc = load_html_with_base(&html, width, height, base_url);
 
-    // Selector resolution: every motion spec must point at ≥1 node.
-    for (m_idx, m) in scene.motion.iter().enumerate() {
-        let hits = resolve_selector(doc.as_ref(), &m.selector);
-        if hits.is_empty() {
-            out.push(Finding {
-                level: Level::Error,
-                origin: origin.clone(),
-                message: format!(
-                    "motion[{}] selector '{}' matched no elements",
-                    m_idx, m.selector
-                ),
-            });
-        }
-    }
-
-    // Detect "scene fades itself out" — a To-kind tween ending at opacity 0
-    // means by scene end the element is invisible. Often unintentional.
-    for (m_idx, m) in scene.motion.iter().enumerate() {
-        if m.kind == MotionKind::To {
-            for (p, v) in &m.props {
-                if matches!(p, crate::motion::PropertyName::Opacity) && *v == 0.0 {
-                    out.push(Finding {
-                        level: Level::Warning,
-                        origin: origin.clone(),
-                        message: format!(
-                            "motion[{}] ends at opacity:0 — element will be invisible at scene end",
-                            m_idx
-                        ),
-                    });
-                }
-            }
-        }
-    }
-
     if !deep {
         return;
     }
@@ -166,33 +130,7 @@ fn verify_scene(
     // Deep: sample mid-frame, check it has non-background pixels.
     let mid_frame = scene.duration_frames / 2;
     let mid_t = mid_frame as f32 / 30.0; // hardcoded fps for the probe; the real render uses comp.fps
-    let mut motion = crate::motion::MotionScene::new();
-    for m in &scene.motion {
-        match m.kind {
-            MotionKind::From => {
-                motion.from(
-                    doc.as_ref(),
-                    &m.selector,
-                    &m.props,
-                    m.duration_secs,
-                    m.easing.clone(),
-                    m.start_at_secs,
-                );
-            }
-            MotionKind::To => {
-                motion.to(
-                    doc.as_ref(),
-                    &m.selector,
-                    &m.props,
-                    m.duration_secs,
-                    m.easing.clone(),
-                    m.start_at_secs,
-                );
-            }
-        }
-    }
-    motion.tick(mid_t, doc.as_mut());
-    doc.as_mut().resolve(0.0);
+    doc.as_mut().resolve(mid_t as f64);
     let pixels = render_document_to_rgba(doc.as_mut(), width, height);
     if pixels_are_uniform(&pixels) {
         out.push(Finding {
@@ -221,9 +159,8 @@ fn pixels_are_uniform(pixels: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render_offline::{Composition, MotionSpec, SceneSpec};
+    use crate::render_offline::{Composition, SceneSpec};
     use crate::test_utils::BLITZ_GUARD;
-    use animato::Easing;
     use std::path::PathBuf;
 
     fn verify_serial(comp: &Composition, root_dir: &Path, deep: bool) -> Vec<Finding> {
@@ -248,7 +185,7 @@ mod tests {
             width: 64, height: 64, fps: 30, duration_frames: 30,
             scenes: vec![SceneSpec {
                 html_path: PathBuf::from("nonexistent.html"),
-                start_frame: 0, duration_frames: 30, motion: vec![], transition_in: None, video_bg: None,
+                start_frame: 0, duration_frames: 30, transition_in: None, video_bg: None,
             }],
             aspect: None,
             audio_cues: vec![],
@@ -259,62 +196,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_selector_is_error() {
-        let tmp = std::env::temp_dir().join("gamut-verify-test-selector");
-        write_scene(&tmp, "a.html", r#"<div id="hero">Hi</div>"#);
-        let comp = Composition {
-            width: 64, height: 64, fps: 30, duration_frames: 30,
-            scenes: vec![SceneSpec {
-                html_path: PathBuf::from("a.html"),
-                start_frame: 0, duration_frames: 30,
-                motion: vec![MotionSpec {
-                    selector: "#typo".into(),
-                    props: vec![(crate::motion::PropertyName::Y, 60.0)],
-                    duration_secs: 0.5,
-                    easing: Easing::Linear,
-                    start_at_secs: 0.0,
-                    kind: MotionKind::From,
-                }],
-                transition_in: None,
-                video_bg: None,
-            }],
-            aspect: None,
-            audio_cues: vec![],
-        };
-        let findings = verify_serial(&comp, &tmp, false);
-        assert!(findings.iter().any(|f| f.level == Level::Error
-            && f.message.contains("matched no elements")));
-    }
-
-    #[test]
-    fn fadeout_to_zero_is_warning() {
-        let tmp = std::env::temp_dir().join("gamut-verify-test-fadeout");
-        write_scene(&tmp, "a.html", r#"<div id="hero">Bye</div>"#);
-        let comp = Composition {
-            width: 64, height: 64, fps: 30, duration_frames: 30,
-            scenes: vec![SceneSpec {
-                html_path: PathBuf::from("a.html"),
-                start_frame: 0, duration_frames: 30,
-                motion: vec![MotionSpec {
-                    selector: "#hero".into(),
-                    props: vec![(crate::motion::PropertyName::Opacity, 0.0)],
-                    duration_secs: 0.5,
-                    easing: Easing::Linear,
-                    start_at_secs: 0.0,
-                    kind: MotionKind::To,
-                }],
-                transition_in: None,
-                video_bg: None,
-            }],
-            aspect: None,
-            audio_cues: vec![],
-        };
-        let findings = verify_serial(&comp, &tmp, false);
-        assert!(findings.iter().any(|f| f.level == Level::Warning
-            && f.message.contains("opacity:0")));
-    }
-
-    #[test]
     fn scene_overflow_is_error() {
         let tmp = std::env::temp_dir().join("gamut-verify-test-overflow");
         write_scene(&tmp, "a.html", r#"<div>X</div>"#);
@@ -322,7 +203,7 @@ mod tests {
             width: 64, height: 64, fps: 30, duration_frames: 10,
             scenes: vec![SceneSpec {
                 html_path: PathBuf::from("a.html"),
-                start_frame: 5, duration_frames: 10, motion: vec![], transition_in: None, video_bg: None,
+                start_frame: 5, duration_frames: 10, transition_in: None, video_bg: None,
             }],
             aspect: None,
             audio_cues: vec![],

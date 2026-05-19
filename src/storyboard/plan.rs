@@ -336,6 +336,31 @@ pub fn plan_from_screenplay_with_onsets(
     }
 }
 
+/// Scale every shot's `start_secs` + `duration_secs` so the storyboard's
+/// total duration matches `target_secs`. Use after `plan_from_screenplay_*`
+/// when the brief specifies a hard runtime that the velocity-driven
+/// per-shot durations don't naturally land on. Idempotent — calling with
+/// the current `duration_secs` is a no-op.
+pub fn match_runtime(sb: &mut crate::storyboard::Storyboard, target_secs: f32) {
+    if target_secs <= 0.0 || sb.duration_secs <= 0.0 {
+        return;
+    }
+    let scale = target_secs / sb.duration_secs;
+    if (scale - 1.0).abs() < 1e-6 {
+        return;
+    }
+    for shot in &mut sb.shots {
+        shot.start_secs *= scale;
+        shot.duration_secs = (shot.duration_secs * scale).max(MIN_SHOT_SECS);
+        if let Some(t) = &mut shot.transition_in {
+            if let Some(d) = t.duration_secs.as_mut() {
+                *d *= scale;
+            }
+        }
+    }
+    sb.duration_secs = target_secs;
+}
+
 /// Snap scene boundaries (the start of every scene after the first) to
 /// the nearest onset within [`ONSET_SNAP_TOLERANCE_SECS`]. Shots inside
 /// each scene get their `start_secs` shifted by the same delta as the
@@ -475,6 +500,38 @@ mod tests {
         let sb = plan_from_screenplay(&s, &v, "x.fountain", "v.json", 30, [1920, 1080]);
         assert!(sb.shots.is_empty());
         assert!(sb.scenes.is_empty());
+    }
+
+    #[test]
+    fn match_runtime_scales_to_target() {
+        let src = "EXT. ALLEY - NIGHT\n\nA puddle.\n\nA cat.\n\nA siren.\n";
+        let s = parse(src).expect("parse");
+        let v = baseline_velocity(10.0);
+        let mut sb = plan_from_screenplay(&s, &v, "x.fountain", "v.json", 30, [1920, 1080]);
+        let original = sb.duration_secs;
+        assert!(original > 0.0);
+        super::match_runtime(&mut sb, 12.0);
+        assert!((sb.duration_secs - 12.0).abs() < 1e-3, "got {}", sb.duration_secs);
+        let sum: f32 = sb.shots.iter().map(|s| s.duration_secs).sum();
+        assert!((sum - 12.0).abs() < 1e-2, "shot durations sum {sum} != 12");
+        if let (Some(first), Some(last)) = (sb.shots.first(), sb.shots.last()) {
+            let end = last.start_secs + last.duration_secs;
+            assert!((end - 12.0).abs() < 1e-2, "last shot ends at {end}");
+            assert!(first.start_secs.abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn match_runtime_is_noop_for_identity() {
+        let src = "EXT. ALLEY - NIGHT\n\nA puddle.\n";
+        let s = parse(src).expect("parse");
+        let v = baseline_velocity(10.0);
+        let mut sb = plan_from_screenplay(&s, &v, "x.fountain", "v.json", 30, [1920, 1080]);
+        let before = sb.duration_secs;
+        let before_first_dur = sb.shots[0].duration_secs;
+        super::match_runtime(&mut sb, before);
+        assert!((sb.duration_secs - before).abs() < 1e-6);
+        assert!((sb.shots[0].duration_secs - before_first_dur).abs() < 1e-6);
     }
 
     #[test]

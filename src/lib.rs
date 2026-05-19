@@ -33,10 +33,12 @@ pub mod audio;
 pub mod backends;
 #[path = "c2pa/mod.rs"]
 pub mod c2pa_credentials;
+pub mod compose;
 pub mod director;
 pub mod grammar;
 pub mod image_analysis;
-pub mod motion;
+pub mod inline_video;
+pub mod pipelines;
 pub mod prompts;
 pub mod query;
 pub mod render;

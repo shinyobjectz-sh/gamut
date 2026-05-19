@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+mod handlers;
+
 #[derive(Parser)]
 #[command(
     name = "gamut",
@@ -73,6 +75,15 @@ enum Cmd {
         /// PEM-encoded private key matching `--signing-cert`.
         #[arg(long, requires = "signing_cert")]
         signing_key: Option<PathBuf>,
+        /// Comma-separated aspect ratios. When set, the render loop
+        /// produces one MP4 per aspect ratio (e.g.
+        /// `--aspects 16:9,9:16,1:1` → `<stem>.16x9.mp4 / .9x16.mp4
+        /// / .1x1.mp4`) with the comp resolution overridden per pass.
+        /// Same scene-stills + audio are reused — for aspect-aware
+        /// gen, re-run `gamut image scene-still` with the target
+        /// `--image-size` first.
+        #[arg(long, value_delimiter = ',')]
+        aspects: Vec<String>,
     },
     /// Lint a composition. Without --deep, only structural checks run.
     Verify {
@@ -286,6 +297,132 @@ enum Cmd {
         #[command(subcommand)]
         op: C2paOp,
     },
+    /// Declarative pipeline definitions — list / show / validate / run
+    /// the `*.yaml` files under `packages/gamut/pipeline_defs/`. Each
+    /// YAML declares stages with required input/output artifacts, the
+    /// tools each stage may call, success criteria, and orchestration
+    /// caps (budget, retries, wall-time). The `run` verb is a stub in
+    /// this release — it prints the resolved execution plan; the live
+    /// runtime lands with `gamut workflow run` (wb-oemp).
+    Pipelines {
+        #[command(subcommand)]
+        op: PipelinesOp,
+    },
+    /// Cooperative pipeline runner — walks a pipeline against a working
+    /// directory and reports the next stage to run. Stage completion is
+    /// inferred from `required_artifacts_out` appearing on disk. Run
+    /// repeatedly while the agent (or a human) fills in artifacts.
+    Workflow {
+        #[command(subcommand)]
+        op: WorkflowOp,
+    },
+    /// Lip-sync — graft an audio track onto a driving video so a
+    /// speaker's mouth matches the new dialogue. Default backend is
+    /// `sync-lipsync-2-pro` on Replicate (sync.so's studio tier).
+    /// Hedra Character-3 is the SOTA phoneme-accurate alternative but
+    /// isn't currently on Fal or Replicate as of May 2026.
+    Lipsync {
+        /// Driving video — local path or HTTPS URL.
+        #[arg(long)]
+        video: String,
+        /// Replacement audio — local path or HTTPS URL.
+        #[arg(long)]
+        audio: String,
+        /// Backend identifier. Default `sync-lipsync-2-pro`.
+        #[arg(long, default_value = "sync-lipsync-2-pro")]
+        backend: String,
+        /// Optional sync mode string (provider-defined vocabulary).
+        #[arg(long)]
+        sync_mode: Option<String>,
+        /// Optional generation temperature.
+        #[arg(long)]
+        temperature: Option<f32>,
+        /// Hint that only one face in the frame is speaking.
+        #[arg(long)]
+        active_speaker: Option<bool>,
+        /// Emit the request spec without dispatching the backend call.
+        #[arg(long)]
+        dry_run: bool,
+        /// Max USD spend permitted.
+        #[arg(long, default_value_t = 1.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Optional output path. Without it, the cached MP4 stays in `.gamut-cache/`.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+}
+
+/// Workflow subcommands.
+#[derive(Subcommand)]
+enum WorkflowOp {
+    /// Compute and emit the workflow state report for a pipeline.
+    Run {
+        /// Pipeline name (resolved via `pipelines list`) or a direct
+        /// path to a `.yaml`.
+        name_or_path: String,
+        /// Working directory the report is computed against. Defaults
+        /// to the current directory.
+        #[arg(long)]
+        workdir: Option<PathBuf>,
+        /// Override the pipeline search directory used to resolve a
+        /// bare name.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Emit pretty JSON (default). With `--text`, prints a
+        /// human-readable summary instead.
+        #[arg(long)]
+        text: bool,
+    },
+}
+
+/// Declarative-pipeline subcommands.
+#[derive(Subcommand)]
+enum PipelinesOp {
+    /// List every pipeline discovered under the search directory.
+    List {
+        /// Override the search directory. Defaults to
+        /// `packages/gamut/pipeline_defs/` (baked at compile time).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Emit machine-readable JSON instead of the text table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the parsed schema of one pipeline (by name or by path).
+    Show {
+        /// Pipeline name (matched against `name:` in each YAML) or a
+        /// direct path to a `.yaml` file.
+        name_or_path: String,
+        /// Override the search directory used to resolve a bare name.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Emit JSON. Default is YAML round-trip.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Parse + validate a YAML pipeline. Exits non-zero on any error.
+    Validate {
+        /// Path to the YAML file.
+        path: PathBuf,
+    },
+    /// Print the execution plan for a pipeline + brief. Stub: actual
+    /// stage execution lives in `gamut workflow run` (wb-oemp).
+    Run {
+        /// Pipeline name or path.
+        name_or_path: String,
+        /// Optional brief JSON to bind into the plan. Surfaced in the
+        /// plan output only — execution lands with wb-oemp.
+        brief: Option<PathBuf>,
+        /// Override the search directory used to resolve a bare name.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
 /// C2PA subcommands. Sign attaches a signed manifest declaring AI-generation
@@ -358,6 +495,38 @@ enum DirectorOp {
         /// `"A24-flavored, 35mm grain, dusk palette"`).
         #[arg(long)]
         style_anchor: Option<String>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+        /// Cache root for the underlying FAL client.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+    },
+    /// Rubric-graded prompt mutation (wb-8ync). Given a failed shot's
+    /// original prompt + the VLM verify findings, ask the LLM to
+    /// rewrite the prompt so each FAIL/WARN is addressed. Caller is
+    /// expected to cap `previous_mutations` at ~3 before escalating
+    /// to surgical edit / human checkpoint.
+    Grade {
+        /// Path to the brief.
+        brief: PathBuf,
+        /// The original prompt that produced the failed gen.
+        #[arg(long)]
+        prompt: String,
+        /// Path to the VisionVerifyResult JSON emitted by
+        /// `gamut image verify-shot` (or equivalent).
+        #[arg(long)]
+        findings: PathBuf,
+        /// Earlier mutations the grader has already produced for this
+        /// shot. Each --previous flag adds one entry. Default: none.
+        #[arg(long = "previous", value_name = "PROMPT")]
+        previous: Vec<String>,
+        /// LLM choice — same routing as `director synthesize`.
+        #[arg(long, default_value = "gemini")]
+        model: String,
+        /// Output path for the GraderResult JSON.
+        #[arg(short, long)]
+        out: PathBuf,
         /// Pretty-print the emitted JSON.
         #[arg(long)]
         pretty: bool,
@@ -501,6 +670,12 @@ enum StoryboardOp {
         /// when you want raw heuristic durations for comparison.
         #[arg(long)]
         no_snap: bool,
+        /// Scale every shot's start + duration so the storyboard total
+        /// hits this target in seconds. Use when the brief's RUNTIME
+        /// line doesn't naturally fall out of velocity-driven shot
+        /// pacing. Typically set to the brief's RUNTIME value verbatim.
+        #[arg(long)]
+        match_runtime: Option<f32>,
     },
     /// Run structural verification gates over a storyboard. Reports
     /// errors + warnings; exit code 1 when any error is found.
@@ -556,6 +731,40 @@ enum StoryboardOp {
         #[arg(long, default_value = ".gamut-cache")]
         cache: PathBuf,
         /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// Generate a playable storyboard "rough cut" by running cheap-tier
+    /// i2v on every Img2Vid shot in parallel. Per wb-34ls — assembles a
+    /// previewable rough cut in ~60s at ~\$0.60 for a 6-shot spot, so
+    /// the author can iterate on cut order / re-prompt before committing
+    /// to hero-tier gen. Live mode caches per-shot MP4s; cache hits make
+    /// the next iteration nearly free.
+    #[command(name = "rough-cut")]
+    RoughCut {
+        /// Path to the storyboard JSON.
+        storyboard: PathBuf,
+        /// Output directory for per-shot MP4s + `rough-cut.json` manifest.
+        /// Created if missing.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Backend identifier. Default `fal-wan-i2v` (~\$0.10/clip).
+        #[arg(long, default_value = "fal-wan-i2v")]
+        backend: String,
+        /// Per-shot duration (seconds). Default 2.0 — enough to read
+        /// motion, cheap enough to roll on every iteration.
+        #[arg(long, default_value_t = 2.0)]
+        duration: f32,
+        /// Emit the plan without dispatching backend calls.
+        #[arg(long)]
+        dry_run: bool,
+        /// Whole-call cost ceiling (USD). 0.0 disables the gate.
+        #[arg(long, default_value_t = 1.0)]
+        max_cost: f32,
+        /// Cache root for the underlying FAL client.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Pretty-print the emitted manifest.
         #[arg(long)]
         pretty: bool,
     },
@@ -1000,6 +1209,34 @@ enum ImageOp {
         /// WCAG threshold. Default 4.5 (AA for normal text).
         #[arg(long, default_value_t = 4.5)]
         threshold: f32,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// Build a render-time scrim plan as CSS custom properties.
+    /// Combines negative-space + contrast: picks the cleanest grid cell
+    /// for text, recommends a text color, picks the opposite color as
+    /// the scrim, computes the opacity needed to clear `--threshold`,
+    /// and emits a ready-to-paste `:root { … }` block of variables
+    /// (`--scrim-color`, `--scrim-opacity`, `--text-color-recommended`,
+    /// `--negative-space-{x,y,w,h}`). Scene HTML reads the vars instead
+    /// of hard-coding scrim values per shot.
+    Scrim {
+        /// Path to the source PNG/JPG (typically the scene-still).
+        image: PathBuf,
+        /// Negative-space grid rows. Default 3.
+        #[arg(long, default_value_t = 3)]
+        rows: u32,
+        /// Negative-space grid columns. Default 3.
+        #[arg(long, default_value_t = 3)]
+        cols: u32,
+        /// WCAG threshold. Default 4.5 (AA for normal text).
+        #[arg(long, default_value_t = 4.5)]
+        threshold: f32,
+        /// Optional output file. When set, writes the JSON report to
+        /// the path; otherwise prints to stdout.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
         /// Pretty-print the emitted JSON.
         #[arg(long)]
         pretty: bool,
@@ -1586,6 +1823,53 @@ enum ShotOp {
         #[arg(long)]
         pretty: bool,
     },
+    /// Multi-reference video gen — pass 1–N reference images (and
+    /// optionally reference videos) plus a prompt; the model
+    /// conditions on every ref simultaneously. Used for subject
+    /// preservation + multi-control (depth maps + canny edges + pose
+    /// stacks all feed in as ref-image peers). Default backend:
+    /// Replicate `wan-video/wan-2.7-r2v`.
+    #[command(name = "multi-ref")]
+    MultiRef {
+        /// Generation prompt.
+        prompt: String,
+        /// Reference images — comma-separated URLs or local paths.
+        #[arg(long, value_delimiter = ',')]
+        refs: Vec<String>,
+        /// Reference videos — comma-separated URLs.
+        #[arg(long, value_delimiter = ',')]
+        ref_videos: Vec<String>,
+        /// Backend identifier. Default `replicate-wan-2.7-r2v`.
+        #[arg(long, default_value = "replicate-wan-2.7-r2v")]
+        backend: String,
+        /// Negative prompt (things to avoid).
+        #[arg(long)]
+        negative: Option<String>,
+        /// Clip duration in seconds.
+        #[arg(long, default_value_t = 5.0)]
+        duration: f32,
+        /// Aspect ratio.
+        #[arg(long, default_value = "16:9")]
+        aspect: String,
+        /// Random seed.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Emit the request spec without hitting the API.
+        #[arg(long)]
+        dry_run: bool,
+        /// Max USD spend permitted.
+        #[arg(long, default_value_t = 1.0)]
+        max_cost: f32,
+        /// Cache root.
+        #[arg(long, default_value = ".gamut-cache")]
+        cache: PathBuf,
+        /// Optional output path.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Pretty-print the emitted JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -1603,10 +1887,11 @@ fn main() -> ExitCode {
             cache_root,
             signing_cert,
             signing_key,
-        } => run_render(
+            aspects,
+        } => handlers::render::run(
             comp,
             out,
-            RenderC2paOpts {
+            handlers::render::C2paOpts {
                 sign: sign_c2pa,
                 title,
                 author,
@@ -1614,8 +1899,9 @@ fn main() -> ExitCode {
                 signing_cert,
                 signing_key,
             },
+            aspects,
         ),
-        Cmd::Verify { comp, deep } => run_verify(comp, deep),
+        Cmd::Verify { comp, deep } => handlers::verify::run(comp, deep),
         Cmd::Query {
             comp,
             at,
@@ -1674,123 +1960,44 @@ fn main() -> ExitCode {
             clip,
             max_diff_ratio,
             report,
-        } => run_diff(a, b, metric, threshold, clip, max_diff_ratio, report),
+        } => handlers::diff::run(a, b, metric, threshold, clip, max_diff_ratio, report),
         Cmd::Shader { op: ShaderOp::Validate { .. } } => {
             eprintln!("gamut shader: not yet implemented — tracked at wb-so23 (Phase 7a).");
             ExitCode::from(3)
         }
         Cmd::Screenplay { op: ScreenplayOp::Parse { path, pretty, out } } => {
-            run_screenplay_parse(path, pretty, out)
+            handlers::screenplay::run(path, pretty, out)
         }
-        Cmd::Velocity { op } => run_velocity(op),
+        Cmd::Velocity { op } => handlers::velocity::run(op),
         Cmd::Storyboard { op } => run_storyboard(op),
-        Cmd::Continuity { op } => run_continuity(op),
-        Cmd::Transitions { op } => run_transitions(op),
+        Cmd::Continuity { op } => handlers::continuity::run(op),
+        Cmd::Transitions { op } => handlers::transitions::run(op),
         Cmd::Shot { op } => run_shot(op),
-        Cmd::Dialogue { op } => run_dialogue(op),
-        Cmd::Captions { op } => run_captions(op),
+        Cmd::Dialogue { op } => handlers::dialogue::run(op),
+        Cmd::Captions { op } => handlers::captions::run(op),
         Cmd::Image { op } => run_image(op),
-        Cmd::Music { op } => run_music(op),
-        Cmd::Brief { op } => run_brief(op),
-        Cmd::Director { op } => run_director(op),
-        Cmd::C2pa { op } => run_c2pa(op),
-    }
-}
-
-struct RenderC2paOpts {
-    sign: bool,
-    title: Option<String>,
-    author: Option<String>,
-    cache_root: Option<PathBuf>,
-    signing_cert: Option<PathBuf>,
-    signing_key: Option<PathBuf>,
-}
-
-fn run_c2pa(op: C2paOp) -> ExitCode {
-    use gamut::c2pa_credentials::{sign_mp4, verify};
-    use gamut::render_offline::Composition;
-    match op {
-        C2paOp::Sign {
-            input,
+        Cmd::Music { op } => handlers::music::run(op),
+        Cmd::Brief { op } => handlers::brief::run(op),
+        Cmd::Director { op } => handlers::director::run(op),
+        Cmd::C2pa { op } => handlers::c2pa::run(op),
+        Cmd::Pipelines { op } => handlers::pipelines::run(op),
+        Cmd::Workflow { op } => handlers::workflow::run(op),
+        Cmd::Lipsync {
+            video,
+            audio,
+            backend,
+            sync_mode,
+            temperature,
+            active_speaker,
+            dry_run,
+            max_cost,
+            cache,
             out,
-            comp,
-            title,
-            author,
-            cache_root,
-            signing_cert,
-            signing_key,
-        } => {
-            let (composition, root_dir) = match Composition::from_json_path(&comp) {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("error loading {}: {e}", comp.display());
-                    return ExitCode::from(2);
-                }
-            };
-            let cache = cache_root.unwrap_or_else(|| root_dir.join(".gamut-cache"));
-            let cache_opt = if cache.exists() { Some(cache.as_path()) } else { None };
-            let key = match load_signing_key(signing_cert.as_deref(), signing_key.as_deref()) {
-                Ok(k) => k,
-                Err(code) => return code,
-            };
-            let auto_title = title.unwrap_or_else(|| {
-                comp.file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("gamut export")
-                    .to_string()
-            });
-            match sign_mp4(
-                &composition,
-                cache_opt,
-                Some(auto_title.as_str()),
-                author.as_deref(),
-                &input,
-                &out,
-                key,
-            ) {
-                Ok(report) => {
-                    println!(
-                        "signed {} → {} ({})",
-                        input.display(),
-                        out.display(),
-                        report.summary
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("c2pa sign failed: {e}");
-                    ExitCode::from(2)
-                }
-            }
-        }
-        C2paOp::Verify { input, json } => match verify(&input) {
-            Ok(report) => {
-                if json {
-                    println!("{}", report.raw_json);
-                } else {
-                    println!("{}", report.summary);
-                    if !report.ingredients.is_empty() {
-                        println!("ingredients:");
-                        for i in &report.ingredients {
-                            println!("  - {i}");
-                        }
-                    }
-                    println!("assertions:");
-                    for a in &report.assertion_labels {
-                        println!("  - {a}");
-                    }
-                }
-                if report.valid {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::from(1)
-                }
-            }
-            Err(e) => {
-                eprintln!("c2pa verify failed: {e}");
-                ExitCode::from(2)
-            }
-        },
+            pretty,
+        } => handlers::lipsync::run(
+            video, audio, backend, sync_mode, temperature, active_speaker, dry_run, max_cost,
+            cache, out, pretty,
+        ),
     }
 }
 
@@ -1817,350 +2024,6 @@ fn load_signing_key(
             }))
         }
         _ => Ok(None),
-    }
-}
-
-fn run_brief(op: BriefOp) -> ExitCode {
-    use gamut::director::brief::AdBrief;
-    match op {
-        BriefOp::Check { path, json, pretty } => {
-            let src = match std::fs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error: read {}: {e}", path.display());
-                    return ExitCode::from(2);
-                }
-            };
-            let brief = match AdBrief::from_markdown(&src) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            let warnings = brief.warnings();
-            if warnings.is_empty() {
-                println!("OK");
-            } else {
-                println!("OK with {} warning(s):", warnings.len());
-                for w in &warnings {
-                    println!("  {}: {}", w.slot, w.message);
-                }
-            }
-            if json {
-                let v = brief.to_json();
-                let s = if pretty {
-                    serde_json::to_string_pretty(&v).unwrap()
-                } else {
-                    serde_json::to_string(&v).unwrap()
-                };
-                println!("{s}");
-            }
-            ExitCode::SUCCESS
-        }
-    }
-}
-
-fn run_director(op: DirectorOp) -> ExitCode {
-    use gamut::backends::fal::FalClient;
-    use gamut::director::{
-        resolve_model_flag, synthesize_shot_attributes, DirectorRequest,
-        FalAnyLlmBackend, ShotSkeleton,
-    };
-    use gamut::storyboard::Storyboard;
-
-    let DirectorOp::Synthesize {
-        brief,
-        storyboard,
-        out,
-        model,
-        style_anchor,
-        pretty,
-        cache,
-    } = op;
-
-    let brief_text = match std::fs::read_to_string(&brief) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("read {}: {e}", brief.display());
-            return ExitCode::from(2);
-        }
-    };
-    let sb_src = match std::fs::read_to_string(&storyboard) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("read {}: {e}", storyboard.display());
-            return ExitCode::from(2);
-        }
-    };
-    let mut sb: Storyboard = match serde_json::from_str(&sb_src) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("parse {}: {e}", storyboard.display());
-            return ExitCode::from(2);
-        }
-    };
-    if sb.shots.is_empty() {
-        eprintln!("storyboard has zero shots; nothing to synthesize");
-        return ExitCode::from(2);
-    }
-
-    let shots: Vec<ShotSkeleton> = sb
-        .shots
-        .iter()
-        .map(|s| ShotSkeleton {
-            id: s.id.clone(),
-            subject: s.subject.clone(),
-            action: shot_action_phrase(s),
-        })
-        .collect();
-
-    let client = match FalClient::from_env(&cache) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("director: FAL client: {e}");
-            return ExitCode::from(2);
-        }
-    };
-    let routed = resolve_model_flag(&model);
-    let llm = FalAnyLlmBackend::new(client, routed);
-
-    let req = DirectorRequest {
-        brief: brief_text,
-        shots,
-        style_anchor,
-    };
-
-    let attrs = match synthesize_shot_attributes(req, &llm) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("director: {e}");
-            return ExitCode::from(3);
-        }
-    };
-
-    for (id, a) in &attrs {
-        if let Some(shot) = sb.shots.iter_mut().find(|s| &s.id == id) {
-            shot.attributes = Some(a.clone());
-        }
-    }
-
-    let serialized = if pretty {
-        serde_json::to_string_pretty(&sb)
-    } else {
-        serde_json::to_string(&sb)
-    };
-    let json = match serialized {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("serialize: {e}");
-            return ExitCode::from(2);
-        }
-    };
-    if let Err(e) = std::fs::write(&out, json) {
-        eprintln!("write {}: {e}", out.display());
-        return ExitCode::from(2);
-    }
-    eprintln!(
-        "director: populated {} of {} shots → {} (model: {routed})",
-        attrs.len(),
-        sb.shots.len(),
-        out.display()
-    );
-    ExitCode::SUCCESS
-}
-
-/// Pull a human-readable action phrase out of the shot's `Generation`
-/// payload. The director uses it as the `action` slot in the skeleton.
-fn shot_action_phrase(shot: &gamut::storyboard::Shot) -> String {
-    use gamut::storyboard::Generation;
-    match &shot.generation {
-        Generation::Img2Vid { motion_prompt, .. } if !motion_prompt.trim().is_empty() => {
-            motion_prompt.clone()
-        }
-        Generation::Txt2Vid { prompt, .. } if !prompt.trim().is_empty() => prompt.clone(),
-        Generation::Controlnet { prompt, .. } if !prompt.trim().is_empty() => {
-            prompt.clone()
-        }
-        Generation::StockSearch { query, .. } if !query.trim().is_empty() => query.clone(),
-        Generation::Native { html } => format!("native render: {html}"),
-        _ => "unspecified".into(),
-    }
-}
-
-fn run_music(op: MusicOp) -> ExitCode {
-    use gamut::backends::elevenlabs::{ElevenLabsClient, ElevenLabsMusicAdapter};
-    use gamut::backends::fal::{FalClient, FalMusicGenAdapter};
-    use gamut::backends::music::{
-        RefConditionedMusicGenBackend, RefConditionedMusicRequest,
-    };
-    use gamut::backends::udio::UdioMusicAdapter;
-    use gamut::backends::{BackendError, RunMode};
-    use gamut::velocity::VelocityProfile;
-    match op {
-        MusicOp::Gen {
-            prompt,
-            velocity,
-            style,
-            duration,
-            bpm,
-            backend,
-            variant,
-            seed,
-            dry_run,
-            max_cost,
-            cache,
-            out,
-            pretty,
-        } => {
-            // Compose the request — either from velocity or from explicit prompt+duration.
-            let mut req = match (velocity.as_ref(), prompt.as_ref(), duration) {
-                (Some(v_path), _, _) => {
-                    let v: VelocityProfile = match std::fs::read_to_string(v_path)
-                        .map_err(|e| format!("read {}: {e}", v_path.display()))
-                        .and_then(|s| {
-                            serde_json::from_str(&s).map_err(|e| format!("parse velocity: {e}"))
-                        }) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            eprintln!("{e}");
-                            return ExitCode::from(2);
-                        }
-                    };
-                    let mut r = RefConditionedMusicRequest::from_velocity(&v, &style);
-                    if let Some(d) = duration {
-                        r.duration_secs = d;
-                    }
-                    // Allow `--prompt` to fully override the derived prompt while
-                    // keeping the velocity-derived duration + BPM defaults.
-                    if let Some(p) = prompt.as_ref() {
-                        r.prompt = p.clone();
-                    }
-                    r
-                }
-                (None, Some(p), Some(d)) => RefConditionedMusicRequest::new(p, d),
-                _ => {
-                    eprintln!("supply either --velocity <path>, or both --prompt and --duration.");
-                    return ExitCode::from(3);
-                }
-            };
-            if let Some(b) = bpm {
-                req.bpm = Some(b);
-            }
-            if variant.is_some() {
-                req.model_variant = variant;
-            }
-            if let Some(s) = seed {
-                req.seed = Some(s);
-            }
-
-            let mode = if dry_run {
-                RunMode::DryRun
-            } else {
-                RunMode::Live {
-                    max_cost_usd: max_cost,
-                }
-            };
-
-            let outcome = match backend.as_str() {
-                "elevenlabs" | "elevenlabs-music" => {
-                    let client = if dry_run {
-                        ElevenLabsClient::with_key("dry-run", &cache)
-                    } else {
-                        match ElevenLabsClient::from_env(&cache) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                eprintln!("backend elevenlabs: {e}");
-                                if let BackendError::MissingCredential(name) = &e {
-                                    eprintln!(
-                                        "set {name} or pass --dry-run to preview. \
-                                         Note: the key must carry the `music_generation` \
-                                         permission — TTS-only keys 401."
-                                    );
-                                }
-                                return ExitCode::from(2);
-                            }
-                        }
-                    };
-                    let adapter = ElevenLabsMusicAdapter::new(client);
-                    adapter.generate(&req, mode)
-                }
-                "udio" => {
-                    let adapter = UdioMusicAdapter::new(&cache);
-                    adapter.generate(&req, mode)
-                }
-                "fal-musicgen" | "musicgen" => {
-                    eprintln!(
-                        "warning: --backend {backend} is DEPRECATED. MusicGen has pending \
-                         training-data litigation; output is not commercial-safe. Prefer \
-                         --backend elevenlabs (Merlin+Kobalt-licensed)."
-                    );
-                    let client = if dry_run {
-                        FalClient::with_key("dry-run", &cache)
-                    } else {
-                        match FalClient::from_env(&cache) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                eprintln!("backend fal-musicgen: {e}");
-                                if let BackendError::MissingCredential(name) = &e {
-                                    eprintln!("set {name} or pass --dry-run to preview.");
-                                }
-                                return ExitCode::from(2);
-                            }
-                        }
-                    };
-                    let adapter = FalMusicGenAdapter::new(client);
-                    adapter.generate(&req, mode)
-                }
-                other => {
-                    eprintln!(
-                        "unknown --backend '{other}', want elevenlabs|udio|fal-musicgen"
-                    );
-                    return ExitCode::from(3);
-                }
-            };
-
-            match outcome {
-                Ok(outcome) => {
-                    if let Some(dest) = out.as_ref() {
-                        if outcome.response.audio_bytes > 0 {
-                            if let Err(e) =
-                                std::fs::copy(&outcome.response.audio_path, dest)
-                            {
-                                eprintln!(
-                                    "copy {} → {}: {e}",
-                                    outcome.response.audio_path.display(),
-                                    dest.display()
-                                );
-                                return ExitCode::from(2);
-                            }
-                        }
-                    }
-                    let payload = serde_json::json!({
-                        "mode": outcome.mode,
-                        "provider": outcome.provider,
-                        "request_hash": outcome.request_hash,
-                        "cached": outcome.cached,
-                        "cost_estimate_usd": outcome.cost_estimate_usd,
-                        "result": outcome.response,
-                    });
-                    let formatted = if pretty {
-                        serde_json::to_string_pretty(&payload)
-                    } else {
-                        serde_json::to_string(&payload)
-                    };
-                    println!(
-                        "{}",
-                        formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("music gen: {e}");
-                    ExitCode::from(2)
-                }
-            }
-        }
     }
 }
 
@@ -2378,10 +2241,57 @@ fn run_image(op: ImageOp) -> ExitCode {
                     );
                     adapter.generate(&req, mode)
                 }
+                "fal-flux-kontext-pro-multi" => {
+                    let client = if dry_run {
+                        FalClient::with_key("dry-run", &cache)
+                    } else {
+                        match FalClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend fal-flux-kontext-pro-multi: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = gamut::backends::fal::FalFluxKontextProMultiAdapter::new(client);
+                    eprintln!(
+                        "scene-still: backend=fal-flux-kontext-pro-multi refs={} est=${:.4}",
+                        req.image_urls.len(),
+                        adapter.estimate_cost(&req).cost_usd
+                    );
+                    adapter.generate(&req, mode)
+                }
+                "fal-flux-kontext-max-multi" => {
+                    let client = if dry_run {
+                        FalClient::with_key("dry-run", &cache)
+                    } else {
+                        match FalClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend fal-flux-kontext-max-multi: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = gamut::backends::fal::FalFluxKontextMaxMultiAdapter::new(client);
+                    eprintln!(
+                        "scene-still: backend=fal-flux-kontext-max-multi refs={} est=${:.4}",
+                        req.image_urls.len(),
+                        adapter.estimate_cost(&req).cost_usd
+                    );
+                    adapter.generate(&req, mode)
+                }
                 other => {
                     eprintln!(
                         "unknown --backend '{other}', want one of: \
-                         seedream | fal-seedream-v45-edit | nano-banana-pro | fal-nano-banana-pro-edit"
+                         seedream | fal-seedream-v45-edit | nano-banana-pro | fal-nano-banana-pro-edit | \
+                         fal-flux-kontext-pro-multi | fal-flux-kontext-max-multi"
                     );
                     return ExitCode::from(3);
                 }
@@ -2468,6 +2378,45 @@ fn run_image(op: ImageOp) -> ExitCode {
                 image_analysis::contrast::analyze(&image, parsed_region, parsed_color, threshold)
             })
         }
+        ImageOp::Scrim {
+            image,
+            rows,
+            cols,
+            threshold,
+            out,
+            pretty,
+        } => {
+            let report = match image_analysis::scrim::analyze(&image, rows, cols, threshold) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("image scrim: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let json = if pretty {
+                serde_json::to_string_pretty(&report)
+            } else {
+                serde_json::to_string(&report)
+            };
+            match (json, out) {
+                (Ok(s), Some(p)) => {
+                    if let Err(e) = std::fs::write(&p, &s) {
+                        eprintln!("write {}: {e}", p.display());
+                        return ExitCode::from(2);
+                    }
+                    eprintln!("wrote {}", p.display());
+                    ExitCode::SUCCESS
+                }
+                (Ok(s), None) => {
+                    println!("{s}");
+                    ExitCode::SUCCESS
+                }
+                (Err(e), _) => {
+                    eprintln!("serialize scrim: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         ImageOp::Composite {
             foreground,
             background,
@@ -2534,8 +2483,29 @@ fn run_image(op: ImageOp) -> ExitCode {
                     let adapter = FalEvfSamAdapter::new(client);
                     adapter.segment(&req, mode)
                 }
+                "replicate-grounded-sam" | "grounded-sam" | "sam-3" => {
+                    use gamut::backends::replicate::{ReplicateClient, ReplicateGroundedSamAdapter};
+                    let client = if dry_run {
+                        ReplicateClient::with_token("dry-run", &cache)
+                    } else {
+                        match ReplicateClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend replicate-grounded-sam: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = ReplicateGroundedSamAdapter::new(client);
+                    adapter.segment(&req, mode)
+                }
                 other => {
-                    eprintln!("unknown --backend '{other}', want fal-evf-sam");
+                    eprintln!(
+                        "unknown --backend '{other}', want fal-evf-sam | replicate-grounded-sam|sam-3"
+                    );
                     return ExitCode::from(3);
                 }
             };
@@ -2936,328 +2906,6 @@ fn run_image_ocr(
     }
 }
 
-fn run_dialogue(op: DialogueOp) -> ExitCode {
-    use gamut::backends::elevenlabs::{ElevenLabsClient, ElevenLabsTtsAdapter};
-    use gamut::backends::tts::{TtsRequest, VoiceIdTtsBackend};
-    use gamut::backends::{BackendError, RunMode};
-    match op {
-        DialogueOp::Tts {
-            text,
-            voice,
-            backend,
-            model,
-            stability,
-            similarity,
-            style,
-            dry_run,
-            max_cost,
-            cache,
-            out,
-            pretty,
-        } => {
-            let req = TtsRequest {
-                text,
-                voice_id: voice,
-                model,
-                stability,
-                similarity_boost: similarity,
-                style,
-            };
-            let mode = if dry_run {
-                RunMode::DryRun
-            } else {
-                RunMode::Live {
-                    max_cost_usd: max_cost,
-                }
-            };
-
-            let outcome = match backend.as_str() {
-                "elevenlabs" => {
-                    let client = if dry_run {
-                        ElevenLabsClient::with_key("dry-run", &cache)
-                    } else {
-                        match ElevenLabsClient::from_env(&cache) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                eprintln!("backend elevenlabs: {e}");
-                                if let BackendError::MissingCredential(name) = &e {
-                                    eprintln!(
-                                        "set {name} or pass --dry-run to preview."
-                                    );
-                                }
-                                return ExitCode::from(2);
-                            }
-                        }
-                    };
-                    let adapter = ElevenLabsTtsAdapter::new(client);
-                    adapter.synthesize(&req, mode)
-                }
-                "fal-kokoro" => {
-                    use gamut::backends::fal::{FalClient, FalKokoroAdapter};
-                    let client = if dry_run {
-                        FalClient::with_key("dry-run", &cache)
-                    } else {
-                        match FalClient::from_env(&cache) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                eprintln!("backend fal-kokoro: {e}");
-                                if let BackendError::MissingCredential(name) = &e {
-                                    eprintln!(
-                                        "set {name} or pass --dry-run to preview."
-                                    );
-                                }
-                                return ExitCode::from(2);
-                            }
-                        }
-                    };
-                    let adapter = FalKokoroAdapter::new(client);
-                    adapter.synthesize(&req, mode)
-                }
-                other => {
-                    eprintln!("unknown --backend '{other}', want elevenlabs|fal-kokoro");
-                    return ExitCode::from(3);
-                }
-            };
-
-            match outcome {
-                Ok(outcome) => {
-                    // Copy the cached MP3 to `--out` if requested.
-                    if let Some(dest) = out.as_ref() {
-                        if outcome.response.audio_bytes > 0 {
-                            if let Err(e) =
-                                std::fs::copy(&outcome.response.audio_path, dest)
-                            {
-                                eprintln!(
-                                    "copy {} → {}: {e}",
-                                    outcome.response.audio_path.display(),
-                                    dest.display()
-                                );
-                                return ExitCode::from(2);
-                            }
-                        }
-                    }
-                    let payload = serde_json::json!({
-                        "mode": outcome.mode,
-                        "provider": outcome.provider,
-                        "request_hash": outcome.request_hash,
-                        "cached": outcome.cached,
-                        "cost_estimate_usd": outcome.cost_estimate_usd,
-                        "result": outcome.response,
-                    });
-                    let formatted = if pretty {
-                        serde_json::to_string_pretty(&payload)
-                    } else {
-                        serde_json::to_string(&payload)
-                    };
-                    println!(
-                        "{}",
-                        formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("dialogue tts: {e}");
-                    ExitCode::from(2)
-                }
-            }
-        }
-        DialogueOp::Captions {
-            audio,
-            text,
-            backend,
-            duration_ms,
-            style,
-            dry_run,
-            max_cost,
-            cache,
-            out,
-            pretty,
-        } => run_dialogue_captions(
-            audio,
-            text,
-            backend,
-            duration_ms,
-            style,
-            dry_run,
-            max_cost,
-            cache,
-            out,
-            pretty,
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_dialogue_captions(
-    audio: String,
-    text: String,
-    backend: String,
-    duration_ms: u32,
-    style: Option<String>,
-    dry_run: bool,
-    max_cost: f32,
-    cache: PathBuf,
-    out: Option<PathBuf>,
-    pretty: bool,
-) -> ExitCode {
-    use gamut::backends::captions::{
-        CaptionsBackend, CaptionsRequest, SyntheticEqualPacingAdapter,
-    };
-    use gamut::backends::fal::{FalClient, FalWhisperWordsAdapter};
-    use gamut::backends::{BackendError, RunMode};
-
-    let mut req = CaptionsRequest::new(audio, text);
-    req.duration_ms = duration_ms;
-
-    let mode = if dry_run {
-        RunMode::DryRun
-    } else {
-        RunMode::Live {
-            max_cost_usd: max_cost,
-        }
-    };
-
-    let outcome = match backend.as_str() {
-        "fal-whisper-words" => {
-            let client = if dry_run {
-                FalClient::with_key("dry-run", &cache)
-            } else {
-                match FalClient::from_env(&cache) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        eprintln!("backend fal-whisper-words: {e}");
-                        if let BackendError::MissingCredential(name) = &e {
-                            eprintln!("set {name} or pass --dry-run to preview.");
-                        }
-                        return ExitCode::from(2);
-                    }
-                }
-            };
-            let adapter = FalWhisperWordsAdapter::new(client);
-            adapter.captions(&req, mode)
-        }
-        "synthetic" => SyntheticEqualPacingAdapter::new().captions(&req, mode),
-        other => {
-            eprintln!("unknown --backend '{other}', want fal-whisper-words|synthetic");
-            return ExitCode::from(3);
-        }
-    };
-
-    match outcome {
-        Ok(outcome) => {
-            let payload = serde_json::json!({
-                "mode": outcome.mode,
-                "provider": outcome.provider,
-                "request_hash": outcome.request_hash,
-                "cached": outcome.cached,
-                "cost_estimate_usd": outcome.cost_estimate_usd,
-                "style": style,
-                "result": outcome.response,
-            });
-            let formatted = if pretty {
-                serde_json::to_string_pretty(&payload)
-            } else {
-                serde_json::to_string(&payload)
-            };
-            let text = formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#));
-            if let Some(path) = out.as_ref() {
-                if let Err(e) = std::fs::write(path, &text) {
-                    eprintln!("write {}: {e}", path.display());
-                    return ExitCode::from(2);
-                }
-            } else {
-                println!("{text}");
-            }
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("dialogue captions: {e}");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn run_captions(op: CaptionsOp) -> ExitCode {
-    use gamut::backends::captions::{render_overlay_html, CaptionsResult, OverlayConfig, OverlayStyle};
-    match op {
-        CaptionsOp::Overlay {
-            r#in,
-            style,
-            duration,
-            width,
-            height,
-            out,
-        } => {
-            let raw = match std::fs::read_to_string(&r#in) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("read {}: {e}", r#in.display());
-                    return ExitCode::from(2);
-                }
-            };
-            // Two shapes accepted: a bare CaptionsResult, OR the
-            // wrapped payload `gamut dialogue captions` emits
-            // (`{result: {...}, style: "..."}`).
-            let value: serde_json::Value = match serde_json::from_str(&raw) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("parse captions JSON: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let (result_val, embedded_style) = if value.get("result").is_some() {
-                (
-                    value.get("result").cloned().unwrap_or(serde_json::Value::Null),
-                    value
-                        .get("style")
-                        .and_then(|s| s.as_str())
-                        .map(|s| s.to_string()),
-                )
-            } else {
-                (value, None)
-            };
-            let result: CaptionsResult = match serde_json::from_value(result_val) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("decode CaptionsResult: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            // CLI --style overrides the embedded style only when caller
-            // didn't pass the default; here we trust the CLI flag.
-            let style_str = if style == "hormozi" {
-                embedded_style.unwrap_or(style)
-            } else {
-                style
-            };
-            let parsed_style = match OverlayStyle::from_str(&style_str) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return ExitCode::from(3);
-                }
-            };
-            let cfg = OverlayConfig {
-                style: parsed_style,
-                duration_ms: duration,
-                width_px: width,
-                height_px: height,
-            };
-            let html = render_overlay_html(&result, &cfg);
-            if let Err(e) = std::fs::write(&out, html) {
-                eprintln!("write {}: {e}", out.display());
-                return ExitCode::from(2);
-            }
-            println!(
-                "{{\"out\":\"{}\",\"style\":\"{}\"}}",
-                out.display(),
-                parsed_style.as_str()
-            );
-            ExitCode::SUCCESS
-        }
-    }
-}
-
 fn run_shot(op: ShotOp) -> ExitCode {
     use gamut::backends::fal::{
         FalClient, FalFluxSchnellAdapter, FalKlingO1Adapter, FalWanI2vAdapter, FalWanT2vAdapter,
@@ -3342,8 +2990,38 @@ fn run_shot(op: ShotOp) -> ExitCode {
                     let adapter = FalWanT2vAdapter::new(client);
                     adapter.generate(&req, mode)
                 }
+                veo if veo.starts_with("veo") || veo.starts_with("google-veo") => {
+                    use gamut::backends::google::{GoogleAiClient, GoogleVeoAdapter, VeoModel};
+                    let model = match VeoModel::parse(veo) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            eprintln!("backend: {e}");
+                            return ExitCode::from(3);
+                        }
+                    };
+                    let client = if dry_run {
+                        GoogleAiClient::with_key("dry-run", &cache)
+                    } else {
+                        match GoogleAiClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend google-veo: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = GoogleVeoAdapter::new(client, model);
+                    <GoogleVeoAdapter as gamut::backends::video::Txt2VidGenBackend>::generate(
+                        &adapter, &req, mode,
+                    )
+                }
                 other => {
-                    eprintln!("unknown --backend '{other}', want fal-wan-t2v");
+                    eprintln!(
+                        "unknown --backend '{other}', want fal-wan-t2v | veo|veo-3.1 | veo-fast|veo-3.1-fast | veo-lite|veo-3.1-lite"
+                    );
                     return ExitCode::from(3);
                 }
             };
@@ -3521,9 +3199,58 @@ fn run_shot(op: ShotOp) -> ExitCode {
                     let adapter = FalKlingO1Adapter::new(client);
                     adapter.generate(&req, mode)
                 }
+                veo if veo.starts_with("veo") || veo.starts_with("google-veo") => {
+                    use gamut::backends::google::{GoogleAiClient, GoogleVeoAdapter, VeoModel};
+                    let model = match VeoModel::parse(veo) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            eprintln!("backend: {e}");
+                            return ExitCode::from(3);
+                        }
+                    };
+                    let client = if dry_run {
+                        GoogleAiClient::with_key("dry-run", &cache)
+                    } else {
+                        match GoogleAiClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend google-veo: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = GoogleVeoAdapter::new(client, model);
+                    <GoogleVeoAdapter as gamut::backends::video::Img2VidGenBackend>::generate(
+                        &adapter, &req, mode,
+                    )
+                }
+                "seedance" | "seedance-1-pro" | "replicate-seedance-1-pro" => {
+                    use gamut::backends::replicate::{ReplicateClient, ReplicateSeedanceProAdapter};
+                    let client = if dry_run {
+                        ReplicateClient::with_token("dry-run", &cache)
+                    } else {
+                        match ReplicateClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend replicate-seedance-1-pro: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = ReplicateSeedanceProAdapter::new(client);
+                    <ReplicateSeedanceProAdapter as gamut::backends::video::Img2VidGenBackend>::generate(
+                        &adapter, &req, mode,
+                    )
+                }
                 other => {
                     eprintln!(
-                        "unknown --backend '{other}', want fal-wan-i2v or fal-kling-o1"
+                        "unknown --backend '{other}', want fal-wan-i2v | fal-kling-o1 | veo|veo-3.1 | veo-fast | veo-lite | seedance|seedance-1-pro"
                     );
                     return ExitCode::from(3);
                 }
@@ -3862,6 +3589,124 @@ fn run_shot(op: ShotOp) -> ExitCode {
             out,
             pretty,
         }),
+        ShotOp::MultiRef {
+            prompt,
+            refs,
+            ref_videos,
+            backend,
+            negative,
+            duration,
+            aspect,
+            seed,
+            dry_run,
+            max_cost,
+            cache,
+            out,
+            pretty,
+        } => run_shot_multi_ref(
+            prompt, refs, ref_videos, backend, negative, duration, aspect, seed, dry_run,
+            max_cost, cache, out, pretty,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_shot_multi_ref(
+    prompt: String,
+    refs: Vec<String>,
+    ref_videos: Vec<String>,
+    backend: String,
+    negative: Option<String>,
+    duration: f32,
+    aspect: String,
+    seed: Option<u64>,
+    dry_run: bool,
+    max_cost: f32,
+    cache: PathBuf,
+    out: Option<PathBuf>,
+    pretty: bool,
+) -> ExitCode {
+    use gamut::backends::replicate::{ReplicateClient, ReplicateWanR2vAdapter};
+    use gamut::backends::video::{MultiRefVideoGenBackend, MultiRefVideoRequest};
+    use gamut::backends::{BackendError, RunMode};
+
+    let req = MultiRefVideoRequest {
+        prompt,
+        reference_images: refs,
+        reference_videos: ref_videos,
+        negative_prompt: negative,
+        duration_secs: duration,
+        aspect_ratio: aspect,
+        seed,
+    };
+    let mode = if dry_run {
+        RunMode::DryRun
+    } else {
+        RunMode::Live {
+            max_cost_usd: max_cost,
+        }
+    };
+    let outcome = match backend.as_str() {
+        "replicate-wan-2.7-r2v" | "wan-2.7-r2v" | "wan-r2v" => {
+            let client = if dry_run {
+                ReplicateClient::with_token("dry-run", &cache)
+            } else {
+                match ReplicateClient::from_env(&cache) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("backend replicate-wan-2.7-r2v: {e}");
+                        if let BackendError::MissingCredential(name) = &e {
+                            eprintln!("set {name} or pass --dry-run to preview.");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            };
+            let adapter = ReplicateWanR2vAdapter::new(client);
+            adapter.generate(&req, mode)
+        }
+        other => {
+            eprintln!("unknown --backend '{other}', want replicate-wan-2.7-r2v|wan-r2v");
+            return ExitCode::from(3);
+        }
+    };
+    match outcome {
+        Ok(outcome) => {
+            if let Some(dest) = out.as_ref() {
+                if outcome.response.video_bytes > 0 {
+                    if let Err(e) = std::fs::copy(&outcome.response.video_path, dest) {
+                        eprintln!(
+                            "copy {} → {}: {e}",
+                            outcome.response.video_path.display(),
+                            dest.display()
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let payload = serde_json::json!({
+                "mode": outcome.mode,
+                "provider": outcome.provider,
+                "request_hash": outcome.request_hash,
+                "cached": outcome.cached,
+                "cost_estimate_usd": outcome.cost_estimate_usd,
+                "result": outcome.response,
+            });
+            let formatted = if pretty {
+                serde_json::to_string_pretty(&payload)
+            } else {
+                serde_json::to_string(&payload)
+            };
+            println!(
+                "{}",
+                formatted.unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("multi-ref: {e}");
+            ExitCode::from(2)
+        }
     }
 }
 
@@ -5044,139 +4889,6 @@ fn serialize_search(
     })
 }
 
-fn run_continuity(op: ContinuityOp) -> ExitCode {
-    use gamut::grammar::{check_continuity, CutSeverity};
-    match op {
-        ContinuityOp::Check { storyboard, json } => {
-            let src = match std::fs::read_to_string(&storyboard) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("read {}: {e}", storyboard.display());
-                    return ExitCode::from(2);
-                }
-            };
-            let sb: gamut::storyboard::Storyboard = match serde_json::from_str(&src) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("parse {}: {e}", storyboard.display());
-                    return ExitCode::from(2);
-                }
-            };
-            let report = check_continuity(&sb);
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else {
-                for f in &report.findings {
-                    let prefix = match f.level {
-                        CutSeverity::Error => "ERROR",
-                        CutSeverity::Warning => "WARN ",
-                        CutSeverity::Info => "INFO ",
-                    };
-                    println!(
-                        "{prefix}  [cut {} · {} → {}] {:?}: {}",
-                        f.cut_index, f.from_shot, f.into_shot, f.rule, f.message
-                    );
-                }
-                println!();
-                if report.ok && report.warnings == 0 {
-                    println!(
-                        "✓ continuity clean across {} cut(s)",
-                        report.cuts_examined
-                    );
-                } else if report.ok {
-                    println!(
-                        "◐ {} warning(s) across {} cut(s)",
-                        report.warnings, report.cuts_examined
-                    );
-                } else {
-                    println!(
-                        "✗ {} error(s), {} warning(s) across {} cut(s)",
-                        report.errors, report.warnings, report.cuts_examined
-                    );
-                }
-            }
-            if report.ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            }
-        }
-    }
-}
-
-fn run_transitions(op: TransitionsOp) -> ExitCode {
-    use gamut::grammar::classify_transitions;
-    match op {
-        TransitionsOp::Classify {
-            screenplay,
-            velocity,
-            pretty,
-            out,
-        } => {
-            let src = match std::fs::read_to_string(&screenplay) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("read {}: {e}", screenplay.display());
-                    return ExitCode::from(2);
-                }
-            };
-            let s = match fountain::parse(&src) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("parse {}: {e}", screenplay.display());
-                    return ExitCode::from(2);
-                }
-            };
-            let v: gamut::velocity::VelocityProfile = match std::fs::read_to_string(&velocity)
-                .map_err(|e| format!("read {}: {e}", velocity.display()))
-                .and_then(|s| serde_json::from_str(&s).map_err(|e| format!("parse velocity: {e}")))
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let classification = classify_transitions(
-                &s,
-                &v,
-                screenplay.display().to_string(),
-                velocity.display().to_string(),
-            );
-            let json = if pretty {
-                serde_json::to_string_pretty(&classification)
-            } else {
-                serde_json::to_string(&classification)
-            };
-            match (json, out) {
-                (Ok(j), Some(p)) => {
-                    if let Err(e) = std::fs::write(&p, j) {
-                        eprintln!("write {}: {e}", p.display());
-                        return ExitCode::from(2);
-                    }
-                    eprintln!(
-                        "wrote {} — {} transition(s) classified",
-                        p.display(),
-                        classification.transitions.len()
-                    );
-                    ExitCode::SUCCESS
-                }
-                (Ok(j), None) => {
-                    println!("{j}");
-                    ExitCode::SUCCESS
-                }
-                (Err(e), _) => {
-                    eprintln!("serialize: {e}");
-                    ExitCode::from(2)
-                }
-            }
-        }
-    }
-}
-
 fn run_storyboard(op: StoryboardOp) -> ExitCode {
     use gamut::storyboard::{
         plan_from_screenplay_with_onsets, verify_storyboard, StoryboardLevel,
@@ -5192,6 +4904,7 @@ fn run_storyboard(op: StoryboardOp) -> ExitCode {
             out,
             onsets,
             no_snap,
+            match_runtime,
         } => {
             let src = match std::fs::read_to_string(&screenplay) {
                 Ok(s) => s,
@@ -5256,7 +4969,7 @@ fn run_storyboard(op: StoryboardOp) -> ExitCode {
                 }
                 _ => None,
             };
-            let sb = plan_from_screenplay_with_onsets(
+            let mut sb = plan_from_screenplay_with_onsets(
                 &s,
                 &v,
                 screenplay.display().to_string(),
@@ -5265,6 +4978,9 @@ fn run_storyboard(op: StoryboardOp) -> ExitCode {
                 res,
                 onset_times.as_deref(),
             );
+            if let Some(target) = match_runtime {
+                gamut::storyboard::plan::match_runtime(&mut sb, target);
+            }
             let json = if pretty {
                 serde_json::to_string_pretty(&sb)
             } else {
@@ -5365,6 +5081,18 @@ fn run_storyboard(op: StoryboardOp) -> ExitCode {
         } => run_storyboard_hero_panels(
             storyboard, out, backend, refs, layout, image_size, seed, dry_run, max_cost, cache,
             pretty,
+        ),
+        StoryboardOp::RoughCut {
+            storyboard,
+            out,
+            backend,
+            duration,
+            dry_run,
+            max_cost,
+            cache,
+            pretty,
+        } => run_storyboard_rough_cut(
+            storyboard, out, backend, duration, dry_run, max_cost, cache, pretty,
         ),
     }
 }
@@ -5614,306 +5342,216 @@ fn parse_resolution(s: &str) -> Option<[u32; 2]> {
     Some([w.trim().parse().ok()?, h.trim().parse().ok()?])
 }
 
-fn run_velocity(op: VelocityOp) -> ExitCode {
-    use gamut::velocity::{
-        detect_onsets_ms, onsets_to_edl, propose_from_screenplay, render_curve_svg,
-        validate_against_bpm,
-    };
-    match op {
-        VelocityOp::Propose { screenplay, out, pretty } => {
-            let src = match std::fs::read_to_string(&screenplay) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("read {}: {e}", screenplay.display());
-                    return ExitCode::from(2);
-                }
-            };
-            let s = match fountain::parse(&src) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("parse {}: {e}", screenplay.display());
-                    return ExitCode::from(2);
-                }
-            };
-            let profile = propose_from_screenplay(&s);
-            let json = if pretty {
-                serde_json::to_string_pretty(&profile)
-            } else {
-                serde_json::to_string(&profile)
-            };
-            match (json, out) {
-                (Ok(j), Some(p)) => {
-                    if let Err(e) = std::fs::write(&p, j) {
-                        eprintln!("write {}: {e}", p.display());
-                        return ExitCode::from(2);
-                    }
-                    eprintln!("wrote {}", p.display());
-                    ExitCode::SUCCESS
-                }
-                (Ok(j), None) => {
-                    println!("{j}");
-                    ExitCode::SUCCESS
-                }
-                (Err(e), _) => {
-                    eprintln!("serialize: {e}");
-                    ExitCode::from(2)
-                }
-            }
-        }
-        VelocityOp::Validate { profile, against, tolerance, window, pretty, fps, no_emit_edl } => {
-            let p = match read_profile(&profile) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("load profile: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let report = match validate_against_bpm(&p, &against, tolerance, window) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("validate: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let json = if pretty {
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            } else {
-                serde_json::to_string(&report).unwrap_or_default()
-            };
-            println!("{json}");
+#[allow(clippy::too_many_arguments)]
+fn run_storyboard_rough_cut(
+    storyboard: PathBuf,
+    out: PathBuf,
+    backend: String,
+    duration: f32,
+    dry_run: bool,
+    max_cost: f32,
+    cache: PathBuf,
+    pretty: bool,
+) -> ExitCode {
+    use gamut::backends::fal::{wan_i2v, FalClient, FalWanI2vAdapter};
+    use gamut::backends::video::{Img2VidGenBackend, Img2VidRequest};
+    use gamut::backends::{BackendError, RunMode};
+    use gamut::storyboard::{Generation, Storyboard};
 
-            if !no_emit_edl && !report.detected_onsets_ms.is_empty() {
-                let duration_ms = (p.duration_secs * 1000.0) as u32;
-                let edl = onsets_to_edl(
-                    &report.detected_onsets_ms,
-                    fps,
-                    "gamut-cuts",
-                    Some(duration_ms),
-                );
-                let edl_path = sibling_edl_path(&against);
-                if let Err(e) = std::fs::write(&edl_path, edl) {
-                    eprintln!("write {}: {e}", edl_path.display());
-                } else {
-                    eprintln!("wrote {}", edl_path.display());
-                }
-            }
-
-            if report.ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            }
-        }
-        VelocityOp::OnsetsToEdl { music, fps, format, out } => {
-            if format != "edl" {
-                eprintln!(
-                    "format `{format}` not implemented yet; only `edl` is supported. \
-                     File a follow-up for fcpxml / premiere-marker-csv."
-                );
-                return ExitCode::from(2);
-            }
-            let onsets = match detect_onsets_ms(&music) {
-                Ok(o) => o,
-                Err(e) => {
-                    eprintln!("detect onsets: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let edl = onsets_to_edl(&onsets, fps, "gamut-cuts", None);
-            match out {
-                Some(p) => {
-                    if let Err(e) = std::fs::write(&p, edl) {
-                        eprintln!("write {}: {e}", p.display());
-                        return ExitCode::from(2);
-                    }
-                    eprintln!("wrote {} ({} onsets)", p.display(), onsets.len());
-                }
-                None => println!("{edl}"),
-            }
-            ExitCode::SUCCESS
-        }
-        VelocityOp::RenderCurve { profile, overlay, out } => {
-            let p = match read_profile(&profile) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("load profile: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let overlay_report = match overlay.as_ref() {
-                Some(path) => match std::fs::read_to_string(path).and_then(|s| {
-                    serde_json::from_str(&s).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-                }) {
-                    Ok(r) => Some(r),
-                    Err(e) => {
-                        eprintln!("load overlay {}: {e}", path.display());
-                        return ExitCode::from(2);
-                    }
-                },
-                None => None,
-            };
-            let svg = render_curve_svg(&p, overlay_report.as_ref());
-            match out {
-                Some(p) => {
-                    if let Err(e) = std::fs::write(&p, svg) {
-                        eprintln!("write {}: {e}", p.display());
-                        return ExitCode::from(2);
-                    }
-                    eprintln!("wrote {}", p.display());
-                }
-                None => println!("{svg}"),
-            }
-            ExitCode::SUCCESS
-        }
+    if backend != "fal-wan-i2v" && backend != "wan" && backend != "wan-2.1" {
+        eprintln!(
+            "unknown --backend '{backend}'. rough-cut draft tier only supports fal-wan-i2v today; \
+             file a follow-up to add seedance/kling drafts."
+        );
+        return ExitCode::from(3);
     }
-}
 
-fn read_profile(path: &PathBuf) -> Result<gamut::velocity::VelocityProfile, String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    serde_json::from_str(&src).map_err(|e| format!("parse {}: {e}", path.display()))
-}
-
-fn sibling_edl_path(audio: &Path) -> PathBuf {
-    let mut p = audio.to_path_buf();
-    let stem = p
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("velocity")
-        .to_owned();
-    p.set_file_name(format!("{stem}.cuts.edl"));
-    p
-}
-
-fn run_screenplay_parse(path: PathBuf, pretty: bool, out: Option<PathBuf>) -> ExitCode {
-    let src = match std::fs::read_to_string(&path) {
+    let src = match std::fs::read_to_string(&storyboard) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("read {}: {e}", path.display());
+            eprintln!("read {}: {e}", storyboard.display());
             return ExitCode::from(2);
         }
     };
-    let screenplay = match fountain::parse(&src) {
-        Ok(s) => s,
+    let sb: Storyboard = match serde_json::from_str(&src) {
+        Ok(v) => v,
         Err(e) => {
-            eprintln!("parse {}: {e}", path.display());
+            eprintln!("parse {}: {e}", storyboard.display());
             return ExitCode::from(2);
         }
     };
-    let json = if pretty {
-        serde_json::to_string_pretty(&screenplay)
-    } else {
-        serde_json::to_string(&screenplay)
-    };
-    match (json, out) {
-        (Ok(s), Some(p)) => {
-            if let Err(e) = std::fs::write(&p, &s) {
-                eprintln!("write {}: {e}", p.display());
-                return ExitCode::from(2);
-            }
-            eprintln!("wrote {}", p.display());
-            ExitCode::SUCCESS
-        }
-        (Ok(s), None) => {
-            println!("{s}");
-            ExitCode::SUCCESS
-        }
-        (Err(e), _) => {
-            eprintln!("serialize: {e}");
-            ExitCode::from(2)
-        }
+
+    #[derive(Serialize, Clone)]
+    struct PlannedShot {
+        shot_id: String,
+        scene_index: usize,
+        shot_index: usize,
+        still: String,
+        prompt: String,
+        duration_secs: f32,
+        seed: Option<u64>,
     }
-}
 
-fn run_render(comp_path: PathBuf, out: Option<PathBuf>, c2pa_opts: RenderC2paOpts) -> ExitCode {
-    let out_path = out.unwrap_or_else(|| comp_path.with_extension("mp4"));
+    let plan: Vec<PlannedShot> = sb
+        .shots
+        .iter()
+        .filter_map(|s| match &s.generation {
+            Generation::Img2Vid { still, motion_prompt, seed, .. } => Some(PlannedShot {
+                shot_id: s.id.clone(),
+                scene_index: s.scene_index,
+                shot_index: s.shot_index,
+                still: still.clone(),
+                prompt: motion_prompt.clone(),
+                duration_secs: duration,
+                seed: *seed,
+            }),
+            _ => None,
+        })
+        .collect();
 
-    let (comp, root_dir) = match Composition::from_json_path(&comp_path) {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("error loading {}: {e}", comp_path.display());
-            return ExitCode::from(2);
-        }
-    };
+    if plan.is_empty() {
+        eprintln!(
+            "rough-cut: storyboard has no Img2Vid shots. draft tier only animates pre-rendered \
+             stills; run storyboard plan + image scene-still first."
+        );
+        return ExitCode::from(2);
+    }
 
-    println!(
-        "rendering {} → {} ({}×{} @{}fps, {} frames, {} scenes, {} audio cues)",
-        comp_path.display(),
-        out_path.display(),
-        comp.width,
-        comp.height,
-        comp.fps,
-        comp.duration_frames,
-        comp.scenes.len(),
-        comp.audio_cues.len(),
+    let estimated_total = wan_i2v::PRICE_PER_CLIP_USD * plan.len() as f32;
+
+    if let Err(e) = std::fs::create_dir_all(&out) {
+        eprintln!("mkdir {}: {e}", out.display());
+        return ExitCode::from(2);
+    }
+
+    eprintln!(
+        "rough-cut: backend={backend} shots={} duration={duration}s est=${estimated_total:.4}",
+        plan.len()
     );
 
-    let stats = match render_composition(&comp, &root_dir, &out_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("render failed: {e}");
+    if dry_run {
+        let manifest = serde_json::json!({
+            "mode": "dry-run",
+            "backend": backend,
+            "shot_count": plan.len(),
+            "estimated_total_usd": estimated_total,
+            "shots": plan,
+        });
+        let json = if pretty {
+            serde_json::to_string_pretty(&manifest).unwrap()
+        } else {
+            serde_json::to_string(&manifest).unwrap()
+        };
+        let manifest_path = out.join("rough-cut.json");
+        if let Err(e) = std::fs::write(&manifest_path, &json) {
+            eprintln!("write {}: {e}", manifest_path.display());
             return ExitCode::from(2);
         }
-    };
-    let wav_bit = if stats.wav_bytes > 0 {
-        format!(", {} bytes wav", stats.wav_bytes)
-    } else {
-        String::new()
-    };
-    println!(
-        "done: {} frames, {} bytes mp4{}, {} ms",
-        stats.video_frames, stats.mp4_bytes, wav_bit, stats.elapsed_ms,
-    );
-
-    if !c2pa_opts.sign {
+        println!("{json}");
         return ExitCode::SUCCESS;
     }
-    // Sign in place: write to a sibling `.signed.mp4`, then atomically swap.
-    // Two-step avoids losing the unsigned file if signing fails halfway.
-    let signed_tmp = out_path.with_extension("signed.mp4");
-    let cache_root = c2pa_opts
-        .cache_root
-        .unwrap_or_else(|| root_dir.join(".gamut-cache"));
-    let cache_opt = if cache_root.exists() {
-        Some(cache_root.as_path())
-    } else {
-        None
-    };
-    let key = match load_signing_key(
-        c2pa_opts.signing_cert.as_deref(),
-        c2pa_opts.signing_key.as_deref(),
-    ) {
-        Ok(k) => k,
-        Err(code) => return code,
-    };
-    let auto_title = c2pa_opts.title.unwrap_or_else(|| {
-        comp_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("gamut export")
-            .to_string()
-    });
-    match gamut::c2pa_credentials::sign_mp4(
-        &comp,
-        cache_opt,
-        Some(auto_title.as_str()),
-        c2pa_opts.author.as_deref(),
-        &out_path,
-        &signed_tmp,
-        key,
-    ) {
-        Ok(report) => {
-            if let Err(e) = std::fs::rename(&signed_tmp, &out_path) {
-                eprintln!("c2pa: rename signed mp4 failed: {e}");
-                return ExitCode::from(2);
-            }
-            println!("c2pa: {}", report.summary);
-            ExitCode::SUCCESS
-        }
+
+    let client = match FalClient::from_env(&cache) {
+        Ok(c) => c,
         Err(e) => {
-            eprintln!("c2pa sign failed (unsigned mp4 left at {}): {e}", out_path.display());
-            let _ = std::fs::remove_file(&signed_tmp);
-            ExitCode::from(2)
+            eprintln!("backend fal-wan-i2v: {e}");
+            if let BackendError::MissingCredential(name) = &e {
+                eprintln!("set {name} or pass --dry-run to preview.");
+            }
+            return ExitCode::from(2);
         }
+    };
+    let adapter = FalWanI2vAdapter::new(client);
+    let mode = RunMode::Live {
+        max_cost_usd: max_cost,
+    };
+
+    let adapter_ref = &adapter;
+    let plan_ref = &plan;
+    let outcomes: Vec<(String, Result<gamut::backends::BackendCallOutcome<gamut::backends::video::VideoResult>, BackendError>)> =
+        std::thread::scope(|s| {
+            let handles: Vec<_> = plan_ref
+                .iter()
+                .map(|shot| {
+                    let req = Img2VidRequest {
+                        prompt: shot.prompt.clone(),
+                        image: shot.still.clone(),
+                        last_frame_url: None,
+                        negative_prompt: None,
+                        apply_default_negatives: true,
+                        duration_secs: shot.duration_secs,
+                        aspect_ratio: "16:9".into(),
+                        seed: shot.seed,
+                    };
+                    s.spawn(move || {
+                        let r = adapter_ref.generate(&req, mode);
+                        (shot.shot_id.clone(), r)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+    #[derive(Serialize)]
+    struct ResultEntry {
+        shot_id: String,
+        ok: bool,
+        cached: Option<bool>,
+        video_path: Option<String>,
+        cost_estimate_usd: Option<f32>,
+        error: Option<String>,
+    }
+    let mut entries: Vec<ResultEntry> = Vec::with_capacity(outcomes.len());
+    let mut total_cost = 0.0f32;
+    let mut ok_count = 0usize;
+    for (shot_id, r) in &outcomes {
+        match r {
+            Ok(o) => {
+                total_cost += o.cost_estimate_usd;
+                ok_count += 1;
+                entries.push(ResultEntry {
+                    shot_id: shot_id.clone(),
+                    ok: true,
+                    cached: Some(o.cached),
+                    video_path: Some(o.response.video_path.display().to_string()),
+                    cost_estimate_usd: Some(o.cost_estimate_usd),
+                    error: None,
+                });
+            }
+            Err(e) => entries.push(ResultEntry {
+                shot_id: shot_id.clone(),
+                ok: false,
+                cached: None,
+                video_path: None,
+                cost_estimate_usd: None,
+                error: Some(e.to_string()),
+            }),
+        }
+    }
+    let manifest = serde_json::json!({
+        "mode": "live",
+        "backend": backend,
+        "shot_count": plan.len(),
+        "ok_count": ok_count,
+        "total_cost_usd": total_cost,
+        "shots": entries,
+        "note": "Concatenate per-shot MP4s with ffmpeg concat-demuxer into a single preview.mp4 — gamut-side concat verb is a follow-up.",
+    });
+    let json = if pretty {
+        serde_json::to_string_pretty(&manifest).unwrap()
+    } else {
+        serde_json::to_string(&manifest).unwrap()
+    };
+    let manifest_path = out.join("rough-cut.json");
+    if let Err(e) = std::fs::write(&manifest_path, &json) {
+        eprintln!("write {}: {e}", manifest_path.display());
+        return ExitCode::from(2);
+    }
+    println!("{json}");
+    if ok_count == plan.len() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }
 
@@ -6391,96 +6029,6 @@ fn run_query(args: QueryArgs) -> ExitCode {
     }
 }
 
-#[derive(Serialize)]
-struct DiffSummary {
-    ok: bool,
-    metric: DiffMetric,
-    threshold: f32,
-    frames_compared: u32,
-    frames_failed: u32,
-    median_score: f32,
-    p95_score: f32,
-    worst: Option<FrameDiff>,
-    total_ms: u128,
-    report_path: Option<String>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_diff(
-    a: PathBuf,
-    b: PathBuf,
-    metric_s: String,
-    threshold: f32,
-    clip_s: Option<String>,
-    max_diff_ratio: f32,
-    report_path: Option<PathBuf>,
-) -> ExitCode {
-    let total_start = Instant::now();
-    let metric = match metric_s.as_str() {
-        "pixelmatch" => DiffMetric::Pixelmatch,
-        "ssim" => DiffMetric::Ssim,
-        other => {
-            eprintln!("unknown --metric '{other}', want 'pixelmatch' or 'ssim'");
-            return ExitCode::from(3);
-        }
-    };
-    let clip = match clip_s.as_deref() {
-        Some(s) => match parse_rect(s) {
-            Some(r) => Some(r),
-            None => {
-                eprintln!("invalid --clip '{s}', want 'x,y,w,h'");
-                return ExitCode::from(3);
-            }
-        },
-        None => None,
-    };
-    let opts = DiffOptions {
-        metric,
-        threshold,
-        clip,
-        max_diff_ratio,
-    };
-    let result = match diff_videos(&a, &b, &opts) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("diff failed: {e}");
-            return ExitCode::from(3);
-        }
-    };
-
-    // Optional full per-frame report sidecar.
-    let mut report_str: Option<String> = None;
-    if let Some(p) = report_path.as_ref() {
-        let json = serde_json::to_string_pretty(&result).expect("diff report");
-        if let Err(e) = std::fs::write(p, &json) {
-            eprintln!("write --report {}: {e}", p.display());
-            return ExitCode::from(3);
-        }
-        report_str = Some(p.display().to_string());
-    }
-
-    let summary = DiffSummary {
-        ok: result.ok,
-        metric: result.metric,
-        threshold: result.threshold,
-        frames_compared: result.frames_compared,
-        frames_failed: result.frames_failed,
-        median_score: result.median_score,
-        p95_score: result.p95_score,
-        worst: result.worst.clone(),
-        total_ms: total_start.elapsed().as_millis(),
-        report_path: report_str,
-    };
-    let json = serde_json::to_string_pretty(&summary).expect("summary");
-    println!("{json}");
-
-    if result.ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    }
-}
-
 fn parse_xy(s: &str) -> Option<(i32, i32)> {
     let (a, b) = s.split_once(',')?;
     Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
@@ -6510,44 +6058,6 @@ fn run_repl_mode(comp_path: PathBuf) -> ExitCode {
     let processed = gamut::query::run_repl(&comp, &root_dir);
     eprintln!("gamut query --repl: processed {processed} command(s)");
     ExitCode::SUCCESS
-}
-
-fn run_verify(comp_path: PathBuf, deep: bool) -> ExitCode {
-    let (comp, root_dir) = match Composition::from_json_path(&comp_path) {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("error loading {}: {e}", comp_path.display());
-            return ExitCode::from(3);
-        }
-    };
-
-    let findings = verify(&comp, &root_dir, deep);
-    let mut errors = 0usize;
-    let mut warnings = 0usize;
-    for f in &findings {
-        let prefix = match f.level {
-            Level::Error => {
-                errors += 1;
-                "ERROR"
-            }
-            Level::Warning => {
-                warnings += 1;
-                "WARN "
-            }
-        };
-        println!("{prefix}  [{}] {}", f.origin, f.message);
-    }
-    println!();
-    if findings.is_empty() {
-        println!("✓ clean: 0 errors, 0 warnings");
-        ExitCode::SUCCESS
-    } else if errors == 0 {
-        println!("◐ {} warning(s), 0 errors", warnings);
-        ExitCode::SUCCESS
-    } else {
-        println!("✗ {} error(s), {} warning(s)", errors, warnings);
-        ExitCode::from(1)
-    }
 }
 
 /// Normalize an "image argument" into something Fal can consume.
@@ -6651,6 +6161,8 @@ fn run_scene_still_variants(a: SceneStillVariantArgs) -> ExitCode {
     enum AdapterEnum {
         Seedream(FalSeedreamEditAdapter),
         Nbp(FalNanoBananaProEditAdapter),
+        KontextProMulti(gamut::backends::fal::FalFluxKontextProMultiAdapter),
+        KontextMaxMulti(gamut::backends::fal::FalFluxKontextMaxMultiAdapter),
     }
     let (adapter, provider, per_call_cost) = match resolved_backend.as_str() {
         "fal-seedream-v45-edit" => {
@@ -6688,6 +6200,44 @@ fn run_scene_still_variants(a: SceneStillVariantArgs) -> ExitCode {
             (
                 AdapterEnum::Nbp(a),
                 "fal-nano-banana-pro-edit".to_string(),
+                cost,
+            )
+        }
+        "fal-flux-kontext-pro-multi" => {
+            let client = match client_factory() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("backend fal-flux-kontext-pro-multi: {e}");
+                    if let BackendError::MissingCredential(name) = &e {
+                        eprintln!("set {name} or pass --dry-run to preview.");
+                    }
+                    return ExitCode::from(2);
+                }
+            };
+            let a = gamut::backends::fal::FalFluxKontextProMultiAdapter::new(client);
+            let cost = a.estimate_cost(&req).cost_usd;
+            (
+                AdapterEnum::KontextProMulti(a),
+                "fal-flux-kontext-pro-multi".to_string(),
+                cost,
+            )
+        }
+        "fal-flux-kontext-max-multi" => {
+            let client = match client_factory() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("backend fal-flux-kontext-max-multi: {e}");
+                    if let BackendError::MissingCredential(name) = &e {
+                        eprintln!("set {name} or pass --dry-run to preview.");
+                    }
+                    return ExitCode::from(2);
+                }
+            };
+            let a = gamut::backends::fal::FalFluxKontextMaxMultiAdapter::new(client);
+            let cost = a.estimate_cost(&req).cost_usd;
+            (
+                AdapterEnum::KontextMaxMulti(a),
+                "fal-flux-kontext-max-multi".to_string(),
                 cost,
             )
         }
@@ -6742,6 +6292,8 @@ fn run_scene_still_variants(a: SceneStillVariantArgs) -> ExitCode {
                     let r = match adapter_ref {
                         AdapterEnum::Seedream(a) => a.generate(&per_req, mode),
                         AdapterEnum::Nbp(a) => a.generate(&per_req, mode),
+                        AdapterEnum::KontextProMulti(a) => a.generate(&per_req, mode),
+                        AdapterEnum::KontextMaxMulti(a) => a.generate(&per_req, mode),
                     };
                     let elapsed_ms = start.elapsed().as_millis() as u64;
                     (seed_value, r, elapsed_ms)

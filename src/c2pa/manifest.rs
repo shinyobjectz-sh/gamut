@@ -267,7 +267,6 @@ mod tests {
                     html_path: PathBuf::from(format!("scenes/s{i}.html")),
                     start_frame: (i as u32) * 30,
                     duration_frames: 30,
-                    motion: vec![],
                     transition_in: None,
                     video_bg: None,
                 })

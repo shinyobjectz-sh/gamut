@@ -303,9 +303,7 @@ pub fn transform_inherits(snap: &FrameSnapshot, selector: &str) -> TransformInhe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::motion::PropertyName;
-    use crate::render_offline::{Composition, MotionKind, MotionSpec, SceneSpec};
-    use animato::Easing;
+    use crate::render_offline::{Composition, SceneSpec};
     use crate::test_utils::BLITZ_GUARD;
     use std::path::{Path, PathBuf};
 
@@ -351,7 +349,6 @@ mod tests {
                 html_path: PathBuf::from("scene.html"),
                 start_frame: 0,
                 duration_frames: 30,
-                motion: vec![],
                 transition_in: None, video_bg: None,
             },
             &dir,
@@ -376,7 +373,6 @@ mod tests {
                 html_path: PathBuf::from("scene.html"),
                 start_frame: 0,
                 duration_frames: 30,
-                motion: vec![],
                 transition_in: None, video_bg: None,
             },
             &dir,
@@ -387,28 +383,27 @@ mod tests {
     }
 
     #[test]
-    fn visibility_returns_transparent_under_fade_in() {
+    fn visibility_returns_transparent_for_opacity_zero_element() {
         let dir = std::env::temp_dir().join("gamut-query-vis-transparent");
-        write_html(&dir, "scene.html", r#"<div id="hero">Hi</div>"#);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("scene.html"),
+            r#"<!doctype html><html><head><style>
+                html, body { margin:0; padding:0; width:100%; height:100%; }
+                #hero { width:200px; height:50px; background:#fff; opacity:0; }
+            </style></head><body><div id="hero">Hi</div></body></html>"#,
+        )
+        .unwrap();
         let (comp, root) = comp_with(
             SceneSpec {
                 html_path: PathBuf::from("scene.html"),
                 start_frame: 0,
                 duration_frames: 30,
-                motion: vec![MotionSpec {
-                    selector: "#hero".into(),
-                    props: vec![(PropertyName::Opacity, 0.0)],
-                    duration_secs: 1.0,
-                    easing: Easing::Linear,
-                    start_at_secs: 0.0,
-                    kind: MotionKind::From,
-                }],
                 transition_in: None, video_bg: None,
             },
             &dir,
         );
 
-        // At t=0 the .from tween places hero at opacity 0.
         let snap = snapshot_serial(&comp, &root, 0.0);
         match visibility_of(&snap, "#hero") {
             VisibilityVerdict::Transparent { opacity } => {
@@ -435,7 +430,6 @@ mod tests {
                 html_path: PathBuf::from("scene.html"),
                 start_frame: 0,
                 duration_frames: 30,
-                motion: vec![],
                 transition_in: None, video_bg: None,
             },
             &dir,
@@ -460,7 +454,6 @@ mod tests {
                 html_path: PathBuf::from("scene.html"),
                 start_frame: 0,
                 duration_frames: 30,
-                motion: vec![],
                 transition_in: None, video_bg: None,
             },
             &dir,
@@ -487,7 +480,7 @@ mod tests {
         let (comp, root) = comp_with(
             SceneSpec {
                 html_path: PathBuf::from("scene.html"),
-                start_frame: 0, duration_frames: 30, motion: vec![], transition_in: None, video_bg: None,
+                start_frame: 0, duration_frames: 30, transition_in: None, video_bg: None,
             },
             &dir,
         );
@@ -512,7 +505,7 @@ mod tests {
         let (comp, root) = comp_with(
             SceneSpec {
                 html_path: PathBuf::from("scene.html"),
-                start_frame: 0, duration_frames: 30, motion: vec![], transition_in: None, video_bg: None,
+                start_frame: 0, duration_frames: 30, transition_in: None, video_bg: None,
             },
             &dir,
         );
@@ -551,7 +544,6 @@ mod tests {
                 html_path: PathBuf::from("scene.html"),
                 start_frame: 0,
                 duration_frames: 30,
-                motion: vec![],
                 transition_in: None, video_bg: None,
             },
             &dir,

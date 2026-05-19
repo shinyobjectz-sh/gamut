@@ -21,6 +21,7 @@ pub mod face_refine;
 pub mod negative_space;
 pub mod ocr;
 pub mod saliency;
+pub mod scrim;
 
 use serde::{Deserialize, Serialize};
 

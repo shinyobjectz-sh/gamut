@@ -1,12 +1,12 @@
 //! Offline orchestrator — walk a composition spec, produce an MP4.
 //!
 //! Given a [`Composition`] describing a series of scenes (HTML files with
-//! optional motion specs) and audio cues, this module:
+//! CSS animations) and audio cues, this module:
 //!
 //! 1. Opens a [`VideoEncoder`] at the composition's resolution + framerate.
-//! 2. For each frame, identifies the active scene, ticks its motion timeline,
-//!    renders the document via Blitz/Vello-CPU, and pushes the RGBA buffer
-//!    into the encoder.
+//! 2. For each frame, identifies the active scene, advances Stylo's CSS
+//!    animation clock via `BaseDocument::resolve(now)`, renders the document
+//!    via Blitz/Vello-CPU, and pushes the RGBA buffer into the encoder.
 //! 3. Builds an [`AudioMixer`] from the composition's cues, renders the full
 //!    audio buffer.
 //! 4. Writes a stereo PCM WAV alongside the MP4. (Container-side audio mux
@@ -28,7 +28,6 @@
 //!     scenes: vec![SceneSpec {
 //!         html_path: PathBuf::from("scenes/title.html"),
 //!         start_frame: 0, duration_frames: 60,
-//!         motion: vec![],
 //!     }],
 //!     audio_cues: vec![],
 //! };
@@ -36,11 +35,10 @@
 //! ```
 
 use crate::audio::{AudioCue, AudioMixer};
-use crate::motion::{MotionScene, PropertyName};
+use crate::inline_video::{discover_and_seed, update_inline_video_frames, InlineVideo};
 use crate::query::diff::decode_rgba_frames;
 use crate::render::{load_html_with_base, Renderer};
 use crate::video::{Codec, RgbaFrame, VideoEncoder, VideoError};
-use animato::Easing;
 use blitz_html::HtmlDocument;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -55,9 +53,6 @@ pub struct SceneSpec {
     pub start_frame: u32,
     /// Number of frames the scene is visible.
     pub duration_frames: u32,
-    /// Motion tracks attached to the scene. Times in each spec are relative
-    /// to `start_frame`.
-    pub motion: Vec<MotionSpec>,
     /// Optional shader transition into this scene. When present, the first
     /// `transition_in.duration_secs` of the scene's timeline are rendered
     /// as a shady-driven crossfade/wipe/etc. from the previous scene's last
@@ -84,34 +79,6 @@ pub struct TransitionSpec {
     pub shady: String,
     /// Transition window length in seconds.
     pub duration_secs: f32,
-}
-
-/// One Animato tween bound to a CSS-id selector inside a scene.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct MotionSpec {
-    /// CSS-id selector ("#title", "#sub").
-    pub selector: String,
-    /// "from" rest-state values or "to" target values, with the kind picked
-    /// by [`MotionSpec::kind`].
-    pub props: Vec<(PropertyName, f32)>,
-    /// Tween duration in seconds.
-    pub duration_secs: f32,
-    /// Easing curve.
-    pub easing: Easing,
-    /// Time offset from the scene's start, in seconds.
-    pub start_at_secs: f32,
-    /// `From` ↔ GSAP `.from(...)`, `To` ↔ GSAP `.to(...)`.
-    pub kind: MotionKind,
-}
-
-/// Whether motion values are the "from" or "to" end of the tween.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MotionKind {
-    /// Tween from the given values to identity. GSAP `.from`.
-    From,
-    /// Tween from identity to the given values. GSAP `.to`.
-    To,
 }
 
 /// One audio cue scheduled against the composition timeline.
@@ -254,8 +221,8 @@ pub fn render_composition(
         Codec::H264,
     )?;
 
-    // 2. Cache loaded HtmlDocument + MotionScene per scene-index. Document
-    //    is owned per-scene because Blitz mutations are scene-local; we never
+    // 2. Cache loaded HtmlDocument per scene-index. Document is owned
+    //    per-scene because Blitz mutations are scene-local; we never
     //    cross-tick state between scenes.
     let mut scene_state: HashMap<usize, SceneRuntime> = HashMap::new();
 
@@ -329,7 +296,13 @@ pub fn render_composition(
                             .expect("wgpu_pair must be Some when transitions are present")
                             .clone();
                         let src = crate::shader::shady_source(&t_spec.shady)
-                            .unwrap_or_else(|e| panic!("transition compile: {e}"));
+                            .unwrap_or_else(|e| {
+                                panic!(
+                                    "transition compile failed for scene {scene_idx}: {e}\n\
+                                     shady source:\n{}",
+                                    t_spec.shady
+                                )
+                            });
                         crate::shader::TransitionPipeline::new(dev, q, comp.width, comp.height, &src)
                             .unwrap_or_else(|e| panic!("transition pipeline: {e}"))
                     });
@@ -350,9 +323,44 @@ pub fn render_composition(
     stats.mp4_bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
 
     // 4. Audio: render to WAV alongside if any cues present.
-    if !comp.audio_cues.is_empty() {
+    //
+    // Cues come from two places: the manifest-level `comp.audio_cues` list
+    // (from `index.html`'s top-level `<audio>` or a raw `comp.json`), and
+    // per-scene `<audio>` elements embedded inside each scene's HTML. We
+    // discover the latter by re-reading each scene file (cheap — already on
+    // disk; build_scene_runtime reads it lazily for video anyway). Cues with
+    // identical `(asset_path, start_frame)` are de-duplicated so a track
+    // declared in both surfaces doesn't double-mix.
+    let mut combined_cues: Vec<AudioCueSpec> = comp.audio_cues.clone();
+    for (scene_idx, scene) in comp.scenes.iter().enumerate() {
+        let scene_path = root_dir.join(&scene.html_path);
+        let scene_html = match std::fs::read_to_string(&scene_path) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        match crate::compose::extract_scene_audio_cues(
+            &scene_html,
+            scene,
+            scene_idx,
+            comp.fps,
+            comp.duration_frames,
+        ) {
+            Ok(scene_cues) if !scene_cues.is_empty() => {
+                combined_cues = crate::compose::merge_dedup(&combined_cues, scene_cues);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!(
+                    "warning: scene {} audio extraction failed: {e}",
+                    scene_path.display()
+                );
+            }
+        }
+    }
+
+    if !combined_cues.is_empty() {
         let mut mixer = AudioMixer::new(48_000, comp.fps);
-        for cue in &comp.audio_cues {
+        for cue in &combined_cues {
             let resolved = root_dir.join(&cue.asset_path);
             mixer.add_cue(AudioCue {
                 asset_path: resolved,
@@ -381,7 +389,6 @@ pub fn render_composition(
 
 struct SceneRuntime {
     doc: HtmlDocument,
-    motion: MotionScene,
     /// Pre-decoded background-video frames, if the scene has `video_bg`.
     /// One RGBA buffer per source-clip frame, indexed by `clip_frame_idx`.
     video_bg_frames: Vec<Vec<u8>>,
@@ -389,6 +396,12 @@ struct SceneRuntime {
     /// indices to clip-frame indices time-correctly so a 16fps Wan clip
     /// composes properly under a 30fps composition.
     video_bg_native_fps: f32,
+    /// Inline `<video>` elements discovered in the scene HTML. Each carries
+    /// its own decoded frame buffer + timing; the per-frame loop seeks
+    /// each one independently and swaps the buffer into the element's
+    /// `SpecialElementData::Image` slot so blitz-paint's standard image
+    /// path renders it.
+    inline_videos: Vec<InlineVideo>,
 }
 
 fn build_scene_runtime(
@@ -402,11 +415,18 @@ fn build_scene_runtime(
         .unwrap_or_else(|e| panic!("scene html unreadable {}: {e}", resolved.display()));
     // Set base_url to the scene file's absolute path as file:// so relative
     // <img src> / <link href> references resolve against the scene's dir.
-    let absolute = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let absolute = std::fs::canonicalize(&resolved).unwrap_or(resolved.clone());
     let base_url = url::Url::from_file_path(&absolute)
         .ok()
         .map(|u| u.to_string());
-    let doc = load_html_with_base(&html, width, height, base_url);
+    let mut doc = load_html_with_base(&html, width, height, base_url);
+    let scene_dir = absolute.parent().unwrap_or(root_dir).to_path_buf();
+    let inline_videos = discover_and_seed(doc.as_mut(), &scene_dir);
+    // Re-resolve layout in case any inline-video element's intrinsic image
+    // slot mutated the tree's replaced-content shape.
+    if !inline_videos.is_empty() {
+        doc.as_mut().resolve(0.0);
+    }
 
     // Decode the background video once if present. Scales any source size to
     // our comp's (width, height) via swscale (already happens in
@@ -438,32 +458,7 @@ fn build_scene_runtime(
         (Vec::new(), 30.0)
     };
 
-    let mut motion = MotionScene::new();
-    for m in &scene.motion {
-        match m.kind {
-            MotionKind::From => {
-                motion.from(
-                    doc.as_ref(),
-                    &m.selector,
-                    &m.props,
-                    m.duration_secs,
-                    m.easing.clone(),
-                    m.start_at_secs,
-                );
-            }
-            MotionKind::To => {
-                motion.to(
-                    doc.as_ref(),
-                    &m.selector,
-                    &m.props,
-                    m.duration_secs,
-                    m.easing.clone(),
-                    m.start_at_secs,
-                );
-            }
-        }
-    }
-    SceneRuntime { doc, motion, video_bg_frames, video_bg_native_fps }
+    SceneRuntime { doc, video_bg_frames, video_bg_native_fps, inline_videos }
 }
 
 /// Sample the scene's video_bg at a given local-scene-frame, mapping
@@ -507,8 +502,19 @@ fn render_scene_frame(
     local_t_secs: f32,
     comp_fps: u32,
 ) -> Vec<u8> {
-    runtime.motion.tick(local_t_secs, runtime.doc.as_mut());
-    runtime.doc.as_mut().resolve(0.0);
+    // Refresh inline <video> frames before style resolution so the new
+    // RasterImageData drives any object-fit math + layout cascades.
+    if !runtime.inline_videos.is_empty() {
+        update_inline_video_frames(
+            runtime.doc.as_mut(),
+            &runtime.inline_videos,
+            local_t_secs,
+        );
+    }
+    // Drive Stylo's CSS animation engine. `resolve(now)` walks active
+    // @keyframes + transition sets and recomputes styles for time
+    // `now`.
+    runtime.doc.as_mut().resolve(local_t_secs as f64);
     if let Some(bg) = sample_video_bg(runtime, local_frame, comp_fps) {
         let bg_owned = bg.to_vec();
         let fg = renderer.render_transparent(runtime.doc.as_mut());
@@ -569,11 +575,11 @@ mod tests {
             scenes: vec![
                 SceneSpec {
                     html_path: PathBuf::from("a.html"),
-                    start_frame: 0, duration_frames: 10, motion: vec![], transition_in: None, video_bg: None,
+                    start_frame: 0, duration_frames: 10, transition_in: None, video_bg: None,
                 },
                 SceneSpec {
                     html_path: PathBuf::from("b.html"),
-                    start_frame: 10, duration_frames: 10, motion: vec![], transition_in: None, video_bg: None,
+                    start_frame: 10, duration_frames: 10, transition_in: None, video_bg: None,
                 },
             ],
             aspect: None,
@@ -592,7 +598,7 @@ mod tests {
             width: 64, height: 64, fps: 30, duration_frames: 10,
             scenes: vec![SceneSpec {
                 html_path: PathBuf::from("a.html"),
-                start_frame: 5, duration_frames: 10, motion: vec![], transition_in: None, video_bg: None,
+                start_frame: 5, duration_frames: 10, transition_in: None, video_bg: None,
             }],
             aspect: None,
             audio_cues: vec![],
@@ -625,11 +631,11 @@ mod tests {
             scenes: vec![
                 SceneSpec {
                     html_path: PathBuf::from("a.html"),
-                    start_frame: 0, duration_frames: 3, motion: vec![], transition_in: None, video_bg: None,
+                    start_frame: 0, duration_frames: 3, transition_in: None, video_bg: None,
                 },
                 SceneSpec {
                     html_path: PathBuf::from("b.html"),
-                    start_frame: 3, duration_frames: 3, motion: vec![], transition_in: None, video_bg: None,
+                    start_frame: 3, duration_frames: 3, transition_in: None, video_bg: None,
                 },
             ],
             aspect: None,

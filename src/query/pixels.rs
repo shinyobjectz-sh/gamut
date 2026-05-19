@@ -7,9 +7,8 @@
 //! FrameSnapshot in tandem so scene-graph and pixel queries share state.
 
 use super::snapshot::{FrameSnapshot, NodeSnapshot, Rect};
-use crate::motion::MotionScene;
 use crate::render::{load_html_with_base, Renderer};
-use crate::render_offline::{Composition, MotionKind, MotionSpec};
+use crate::render_offline::Composition;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -45,12 +44,7 @@ impl FramePixels {
             .map(|u| u.to_string());
 
         let mut doc = load_html_with_base(&html, comp.width, comp.height, base_url);
-        let mut motion = MotionScene::new();
-        for m in &scene.motion {
-            bind(&mut motion, doc.as_ref(), m);
-        }
-        motion.tick(local_t_secs, doc.as_mut());
-        doc.as_mut().resolve(0.0);
+        doc.as_mut().resolve(local_t_secs as f64);
 
         let mut renderer = Renderer::new(comp.width, comp.height);
         let rgba = renderer.render(doc.as_mut());
@@ -94,19 +88,6 @@ impl FramePixels {
             return None;
         }
         Some(((r / n) as u8, (g / n) as u8, (b / n) as u8, (a / n) as u8))
-    }
-}
-
-fn bind(motion: &mut MotionScene, doc: &blitz_dom::BaseDocument, spec: &MotionSpec) {
-    let easing = spec.easing.clone();
-    let props = spec.props.clone();
-    match spec.kind {
-        MotionKind::From => {
-            motion.from(doc, &spec.selector, &props, spec.duration_secs, easing, spec.start_at_secs);
-        }
-        MotionKind::To => {
-            motion.to(doc, &spec.selector, &props, spec.duration_secs, easing, spec.start_at_secs);
-        }
     }
 }
 

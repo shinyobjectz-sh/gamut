@@ -255,7 +255,6 @@ mod tests {
                 html_path: PathBuf::from("scenes/intro.html"),
                 start_frame: 0,
                 duration_frames: 30,
-                motion: vec![],
                 transition_in: None,
                 video_bg: None,
             }],

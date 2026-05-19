@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# PATH shim around the real `gamut` binary. Logs every invocation to
+# $GAMUT_TRACE_FILE as one JSONL record per call, then forwards the
+# call transparently. Used by `evals/runner.sh` to capture every
+# `gamut` subcommand the agent runs.
+#
+# Required env:
+#   GAMUT_REAL    — absolute path to the real `gamut` binary
+#   GAMUT_TRACE   — absolute path to the trace file (jsonl, appended)
+
+set -u
+
+if [[ -z "${GAMUT_REAL:-}" ]]; then
+  echo "gamut-traced: GAMUT_REAL not set" >&2
+  exit 127
+fi
+if [[ -z "${GAMUT_TRACE:-}" ]]; then
+  echo "gamut-traced: GAMUT_TRACE not set" >&2
+  exit 127
+fi
+
+ts_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+ms_start=$(/usr/bin/python3 -c 'import time; print(int(time.time()*1000))')
+
+stdout_tmp=$(mktemp)
+stderr_tmp=$(mktemp)
+trap 'rm -f "$stdout_tmp" "$stderr_tmp"' EXIT
+
+"$GAMUT_REAL" "$@" > >(tee "$stdout_tmp") 2> >(tee "$stderr_tmp" >&2)
+exit_code=$?
+
+ms_end=$(/usr/bin/python3 -c 'import time; print(int(time.time()*1000))')
+duration_ms=$(( ms_end - ms_start ))
+stdout_bytes=$(wc -c < "$stdout_tmp" | tr -d ' ')
+stderr_bytes=$(wc -c < "$stderr_tmp" | tr -d ' ')
+
+# Build JSON via python so argv quoting is correct without bash gymnastics.
+/usr/bin/python3 - "$ts_start" "$duration_ms" "$exit_code" "$stdout_bytes" "$stderr_bytes" "$@" <<'PY' >> "$GAMUT_TRACE"
+import json, sys
+ts, dur, exit_code, sob, seb, *argv = sys.argv[1:]
+print(json.dumps({
+    "ts": ts,
+    "argv": ["gamut", *argv],
+    "duration_ms": int(dur),
+    "exit": int(exit_code),
+    "stdout_bytes": int(sob),
+    "stderr_bytes": int(seb),
+}, separators=(",", ":")))
+PY
+
+exit "$exit_code"
