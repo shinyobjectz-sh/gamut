@@ -135,3 +135,20 @@ tempfile = "3"
 # Tracked at wb-e8jh.
 [patch.crates-io]
 blitz-paint = { path = "../../vendor/blitz-paint" }
+
+# Vendored stylo — we patch properties/longhands.toml to unblock two
+# Servo-side gates (wb-3v87 backdrop-filter, wb-e8jh.7 background-clip:
+# text). The crate names below are the published-to-crates.io names;
+# the directories use stylo's own workspace member names (e.g. the
+# `stylo` crate lives at vendor/stylo/style).
+stylo                  = { path = "../../vendor/stylo/style" }
+stylo_traits           = { path = "../../vendor/stylo/style_traits" }
+stylo_atoms            = { path = "../../vendor/stylo/stylo_atoms" }
+stylo_dom              = { path = "../../vendor/stylo/stylo_dom" }
+stylo_static_prefs     = { path = "../../vendor/stylo/stylo_static_prefs" }
+stylo_malloc_size_of   = { path = "../../vendor/stylo/malloc_size_of" }
+stylo_derive           = { path = "../../vendor/stylo/style_derive" }
+selectors              = { path = "../../vendor/stylo/selectors" }
+servo_arc              = { path = "../../vendor/stylo/servo_arc" }
+to_shmem               = { path = "../../vendor/stylo/to_shmem" }
+to_shmem_derive        = { path = "../../vendor/stylo/to_shmem_derive" }

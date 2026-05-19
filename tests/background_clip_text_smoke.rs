@@ -124,3 +124,76 @@ fn background_clip_text_masks_gradient_to_glyphs() {
          right cyan hits={right_cyan_hits}, top-padding grey ratio={grey_ratio:.2}"
     );
 }
+
+#[test]
+fn background_clip_text_works_from_stylesheet_rule() {
+    // Same acceptance as the inline-style test but the `background-clip:
+    // text` declaration lives in a <style> sheet rule, not inline. This
+    // is the wb-e8jh.7 path — only works because vendor/stylo locally
+    // adds `extra_servo_values = ["text"]` so Stylo's parser keeps the
+    // Text variant in the computed-value enum.
+    let html = format!(
+        r#"<!doctype html><html><head><style>
+            html, body {{ margin: 0; background: #202020; width: 100%; height: 100%; }}
+            h1 {{
+                margin: 0;
+                padding: 30px 40px;
+                font: 900 120px sans-serif;
+                line-height: 1;
+                background: linear-gradient(90deg, #ff00ff 0%, #00ffff 100%);
+                -webkit-background-clip: text;
+                background-clip: text;
+                color: transparent;
+            }}
+        </style></head><body><h1>GRADIENT</h1></body></html>"#
+    );
+
+    let buf = render_html_to_rgba(&html, WIDTH, HEIGHT);
+    assert_eq!(buf.len(), (WIDTH * HEIGHT * 4) as usize);
+
+    let xs_left: Vec<u32> = (60..160).step_by(5).collect();
+    let xs_right: Vec<u32> = (440..540).step_by(5).collect();
+    let ys: Vec<u32> = (60..160).step_by(5).collect();
+
+    let mut left_magenta_hits = 0;
+    for &x in &xs_left {
+        for &y in &ys {
+            if is_magentaish(pixel(&buf, x, y)) {
+                left_magenta_hits += 1;
+            }
+        }
+    }
+    let mut right_cyan_hits = 0;
+    for &x in &xs_right {
+        for &y in &ys {
+            if is_cyanish(pixel(&buf, x, y)) {
+                right_cyan_hits += 1;
+            }
+        }
+    }
+    let mut top_padding_grey_hits = 0;
+    let mut top_padding_total = 0;
+    for x in (20..580).step_by(20) {
+        for y in (5..25).step_by(5) {
+            top_padding_total += 1;
+            if is_background_grey(pixel(&buf, x, y)) {
+                top_padding_grey_hits += 1;
+            }
+        }
+    }
+    let grey_ratio = top_padding_grey_hits as f32 / top_padding_total as f32;
+
+    assert!(left_magenta_hits > 0, "stylesheet form: no magenta in left text band");
+    assert!(right_cyan_hits > 0, "stylesheet form: no cyan in right text band");
+    assert!(
+        grey_ratio > 0.8,
+        "stylesheet form: top-padding strip not predominantly page-background \
+         (grey_ratio = {grey_ratio:.2}; hits={top_padding_grey_hits}/{top_padding_total}) \
+         — Stylo accessor path may not be firing"
+    );
+
+    eprintln!(
+        "background-clip:text via <style>: left magenta hits={left_magenta_hits}, \
+         right cyan hits={right_cyan_hits}, top-padding grey ratio={grey_ratio:.2}"
+    );
+}
