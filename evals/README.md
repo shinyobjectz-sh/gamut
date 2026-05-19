@@ -21,12 +21,38 @@ evals/
 ├── bin/
 │   └── gamut-traced       # PATH shim — logs every gamut invocation
 ├── briefs/
-│   ├── 001-mini-coffee.md # smallest-possible exercise (1 shot, 5s)
-│   └── 002-tree-runner.md # full 9-line brief, 10-15s spot
-├── judge.md               # rubric the grader fills out per run
-├── verdict-template.md    # form to copy into a run's verdict.md
-└── runner.sh              # spawns the agent, captures, exits
+│   ├── 001-mini-coffee.md       # smallest-possible exercise (1 shot, 5s)
+│   ├── 002-tree-runner.md       # full 9-line brief, 10-15s spot
+│   └── 003-freeform-palette.md  # palette-stress brief (12s, $5)
+├── specs/                  # workbook-eval .eval.md specs
+│   ├── 001-mini-coffee.eval.md
+│   ├── 002-tree-runner.eval.md
+│   └── 003-freeform-palette.eval.md
+├── judge.md               # 6-dimension rubric (referenced from specs)
+├── verdict-template.md    # form to copy into a run's verdict.md (manual mode)
+└── runner.sh              # legacy shell runner — still works for ad-hoc work
 ```
+
+## Running via `workbook-eval` (canonical)
+
+```bash
+node vendor/workbooks/packages/workbook-cli/bin/workbook-eval.mjs \
+  packages/gamut/evals/specs/001-mini-coffee.eval.md
+```
+
+Each spec drives `gamut.commercial` (the action that spawns the agent
+with `bin/gamut-traced` on PATH) and gates the result with:
+
+- `gamut.video_renders` — MP4 plays at expected duration/codec
+- `gamut.cost_below` — `cost_estimate_usd` across trace under brief ceiling
+- `gamut.workflow_complete` — every pipeline stage reports `complete`
+- `gamut.palette_uses` (003 only) — required CSS/HTML features present
+- `gamut.frame_probe` (003 only) — pixel sample asserts visible content
+- `rubric.passes` — vision-mode codex judge against the six-dimension rubric,
+  fed three frames sampled from the rendered MP4
+
+`runner.sh` still works for one-off ad-hoc runs without the full eval
+machinery.
 
 ## Running one
 
