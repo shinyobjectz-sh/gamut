@@ -113,6 +113,17 @@ twox-hash = "1"
 # default, no tokio.
 ureq = { version = "2", features = ["json", "tls"] }
 
+# Async runtime + WebSocket server for `gamut agent serve`. tokio
+# stays opt-in via the `agent` module — every other subsystem in
+# gamut is synchronous + ureq. We pull in just the multi-thread
+# runtime, the net + io drivers, and signal handling. The orchestrator
+# loop itself runs on the runtime via `block_on` so the existing
+# synchronous Gemini client (ureq) can be reused unchanged.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "signal", "time"] }
+tokio-tungstenite = { version = "0.21", default-features = false, features = ["connect", "handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
 # C2PA content credentials. EU AI Act Article 50 enforcement begins
 # Aug 2026 — any AI-generated commercial deliverable shipped to EU
 # markets after that date must carry a C2PA manifest. We disable the

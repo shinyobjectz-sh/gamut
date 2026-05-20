@@ -356,6 +356,45 @@ enum Cmd {
         #[arg(long)]
         pretty: bool,
     },
+    /// `gamut agent` — Gemini-native agent loop. Two frontends share one
+    /// orchestrator: `chat` runs an interactive REPL on stdin/stdout;
+    /// `serve --port N` binds a JSON-RPC 2.0 WebSocket server.
+    Agent {
+        #[command(subcommand)]
+        op: AgentOp,
+    },
+}
+
+/// `gamut agent` subcommands.
+#[derive(Subcommand)]
+enum AgentOp {
+    /// Interactive REPL — one prompt per line, events stream to stderr.
+    Chat {
+        /// Override the Gemini model slug (default `gemini-3.5-flash`).
+        #[arg(long)]
+        model: Option<String>,
+        /// USD cost cap per turn (default 1.00).
+        #[arg(long, default_value_t = 1.0)]
+        max_cost: f32,
+    },
+    /// Bind a WebSocket JSON-RPC server.
+    Serve {
+        /// TCP port to listen on.
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        /// Address to bind. Defaults to `127.0.0.1` — flip to `0.0.0.0`
+        /// only when behind a TLS-terminating proxy.
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        /// Override the Gemini model slug.
+        #[arg(long)]
+        model: Option<String>,
+        /// USD cost cap per turn (default 1.00).
+        #[arg(long, default_value_t = 1.0)]
+        max_cost: f32,
+    },
+    /// Print the JSON tool registry the agent advertises to Gemini.
+    Tools,
 }
 
 /// Workflow subcommands.
@@ -2037,6 +2076,63 @@ fn main() -> ExitCode {
             video, audio, backend, sync_mode, temperature, active_speaker, dry_run, max_cost,
             cache, out, pretty,
         ),
+        Cmd::Agent { op } => run_agent(op),
+    }
+}
+
+fn run_agent(op: AgentOp) -> ExitCode {
+    use gamut::agent::{server, AgentConfig, AgentLoop};
+    let mut config = AgentConfig::default();
+    match op {
+        AgentOp::Chat { model, max_cost } => {
+            if let Some(m) = model {
+                config.model = m;
+            }
+            config.max_cost_usd = max_cost;
+            gamut::agent::chat::run_repl(config);
+            ExitCode::SUCCESS
+        }
+        AgentOp::Serve {
+            port,
+            bind,
+            model,
+            max_cost,
+        } => {
+            if let Some(m) = model {
+                config.model = m;
+            }
+            config.max_cost_usd = max_cost;
+            let state = server::ServerState::new(config);
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("agent serve: tokio runtime: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            if let Err(e) = rt.block_on(server::serve(&bind, port, state)) {
+                eprintln!("agent serve: {e}");
+                return ExitCode::from(2);
+            }
+            ExitCode::SUCCESS
+        }
+        AgentOp::Tools => {
+            let agent = AgentLoop::new(AgentConfig::default());
+            let schemas = agent.tools.schemas();
+            match serde_json::to_string_pretty(&schemas) {
+                Ok(s) => {
+                    println!("{s}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("agent tools: serialize: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
     }
 }
 

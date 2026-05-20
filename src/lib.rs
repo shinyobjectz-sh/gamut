@@ -28,6 +28,7 @@
 
 #![deny(missing_docs)]
 
+pub mod agent;
 pub mod aspect;
 pub mod audio;
 pub mod backends;
