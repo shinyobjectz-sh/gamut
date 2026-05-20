@@ -184,14 +184,19 @@ reference_input:
   analysis_tools: []
 
 tier_policy:
+  # Google-direct defaults (image / video / music). One env var
+  # (GOOGLE_API_KEY) unblocks the full pipeline. TTS stays on
+  # ElevenLabs — Gemini TTS voice quality is currently behind.
+  # Multi-backend overrides (Fal / Replicate / ElevenLabs music) are
+  # still wired via `--backend` flags for power users.
   draft:
-    i2v: wan-2.1
-    still: seedream
-    music: elevenlabs-music
+    i2v: google-veo-3.1-fast
+    still: google-nano-banana-3
+    music: google-lyria-3-clip
     tts: elevenlabs-tts
   hero:
-    i2v: veo-3.1
-    still: nano-banana-pro
-    music: elevenlabs-music
+    i2v: google-veo-3.1
+    still: google-nano-banana-3
+    music: google-lyria-3-pro
     tts: elevenlabs-tts
     upscale: seedvr2-7b

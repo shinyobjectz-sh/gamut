@@ -1870,6 +1870,45 @@ enum ShotOp {
         #[arg(long)]
         pretty: bool,
     },
+    /// Model-as-planner / agent-as-loop video edit. Decomposes a
+    /// natural-language intent into a typed plan, executes it, then
+    /// asks a reviewer model whether the result actually fulfills
+    /// the intent. Retries with the reviewer's critique up to
+    /// `--max-attempts` / `--max-cost`. See wb-ft0o for the design.
+    Edit {
+        /// Input — either an `.mp4` (rendered shot) or a scene `.html`
+        /// (gamut scene file). For mp4 inputs, the executor will try
+        /// to locate a sibling scene HTML for the CSS-only path.
+        input: PathBuf,
+        /// Natural-language edit instruction. Required.
+        #[arg(long)]
+        intent: String,
+        /// Output path. Default: `<input-stem>-edited.mp4` alongside
+        /// the input.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Report JSON output path. Default: `<input-stem>-edit-report.json`.
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// Maximum plan→execute→review attempts.
+        #[arg(long, default_value_t = 3)]
+        max_attempts: u32,
+        /// Aggregate USD budget across all attempts.
+        #[arg(long, default_value_t = 0.50)]
+        max_cost: f32,
+        /// Reviewer score (0..1) at which a result is shipped.
+        #[arg(long, default_value_t = 0.7)]
+        pass_threshold: f32,
+        /// Gemini model slug for the planner.
+        #[arg(long, default_value = "gemini-3.1-pro-preview")]
+        planner_model: String,
+        /// Gemini model slug for the reviewer.
+        #[arg(long, default_value = "gemini-3.5-flash")]
+        reviewer_model: String,
+        /// Plan only — emit the plan JSON to stdout and exit.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -2150,12 +2189,16 @@ fn run_image(op: ImageOp) -> ExitCode {
             let resolved_backend = match backend.as_str() {
                 "seedream" => "fal-seedream-v45-edit",
                 "nano-banana-pro" | "nbp" => "fal-nano-banana-pro-edit",
+                "google-nano-banana-3" | "nano-banana-3" | "nb3" => "google-nano-banana-3",
                 other => other,
             };
             let max_refs_for = |b: &str| -> usize {
                 match b {
                     "fal-nano-banana-pro-edit" => {
                         gamut::backends::fal::nano_banana_pro::MAX_REF_IMAGES
+                    }
+                    "google-nano-banana-3" => {
+                        gamut::backends::google::nano_banana::MAX_REF_IMAGES
                     }
                     _ => gamut::backends::fal::seedream::MAX_REF_IMAGES,
                 }
@@ -2287,10 +2330,34 @@ fn run_image(op: ImageOp) -> ExitCode {
                     );
                     adapter.generate(&req, mode)
                 }
+                "google-nano-banana-3" => {
+                    let client = if dry_run {
+                        gamut::backends::google::GoogleAiClient::with_key("dry-run", &cache)
+                    } else {
+                        match gamut::backends::google::GoogleAiClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend google-nano-banana-3: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = gamut::backends::google::GoogleNanoBanana3Adapter::new(client);
+                    eprintln!(
+                        "scene-still: backend=google-nano-banana-3 refs={} est=${:.4}",
+                        req.image_urls.len(),
+                        adapter.estimate_cost(&req).cost_usd
+                    );
+                    adapter.generate(&req, mode)
+                }
                 other => {
                     eprintln!(
                         "unknown --backend '{other}', want one of: \
                          seedream | fal-seedream-v45-edit | nano-banana-pro | fal-nano-banana-pro-edit | \
+                         google-nano-banana-3 (or nb3) | \
                          fal-flux-kontext-pro-multi | fal-flux-kontext-max-multi"
                     );
                     return ExitCode::from(3);
@@ -3607,6 +3674,132 @@ fn run_shot(op: ShotOp) -> ExitCode {
             prompt, refs, ref_videos, backend, negative, duration, aspect, seed, dry_run,
             max_cost, cache, out, pretty,
         ),
+        ShotOp::Edit {
+            input,
+            intent,
+            out,
+            report,
+            max_attempts,
+            max_cost,
+            pass_threshold,
+            planner_model,
+            reviewer_model,
+            dry_run,
+        } => run_shot_edit(
+            input,
+            intent,
+            out,
+            report,
+            max_attempts,
+            max_cost,
+            pass_threshold,
+            planner_model,
+            reviewer_model,
+            dry_run,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_shot_edit(
+    input: PathBuf,
+    intent: String,
+    out: Option<PathBuf>,
+    report: Option<PathBuf>,
+    max_attempts: u32,
+    max_cost: f32,
+    pass_threshold: f32,
+    planner_model: String,
+    reviewer_model: String,
+    dry_run: bool,
+) -> ExitCode {
+    use gamut::edit::intent::{EditConfig, EditRequest, InputKind};
+
+    let kind = match InputKind::classify(&input) {
+        Some(k) => k,
+        None => {
+            eprintln!(
+                "gamut shot edit: input {} must be an .mp4 or .html",
+                input.display()
+            );
+            return ExitCode::from(3);
+        }
+    };
+    let stem_path = input.with_extension("");
+    let stem = stem_path.display().to_string();
+    let out_path = out.unwrap_or_else(|| PathBuf::from(format!("{stem}-edited.mp4")));
+    let report_path =
+        report.unwrap_or_else(|| PathBuf::from(format!("{stem}-edit-report.json")));
+
+    let req = EditRequest {
+        input: input.clone(),
+        kind,
+        intent,
+        cfg: EditConfig {
+            max_attempts,
+            max_cost_usd: max_cost,
+            pass_threshold,
+            planner_model,
+            reviewer_model,
+            out_path: out_path.clone(),
+            report_path: report_path.clone(),
+            dry_run,
+        },
+    };
+
+    if dry_run {
+        // Dry-run: plan only. Build the planner prompt and emit the
+        // plan JSON to stdout (or the error if the planner failed),
+        // and write the report alongside.
+        match gamut::edit::gemini::api_key_from_env() {
+            Ok(api_key) => {
+                let prompt = gamut::edit::plan::build_planner_prompt(&req, None);
+                match gamut::edit::gemini::generate_text(&req.cfg.planner_model, &prompt, &api_key)
+                {
+                    Ok(raw) => match gamut::edit::plan::parse_plan(&raw) {
+                        Ok(plan) => {
+                            println!("{}", serde_json::to_string_pretty(&plan).unwrap_or(raw));
+                            return ExitCode::SUCCESS;
+                        }
+                        Err(e) => {
+                            eprintln!("plan parse: {e}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("planner: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let result = gamut::edit::run_edit(req);
+    if let Err(e) = gamut::edit::write_report(&result, &report_path) {
+        eprintln!("warning: could not write report: {e}");
+    }
+    if result.shipped.is_some() {
+        println!(
+            "shipped: {} (attempt {}, score {:.2})",
+            result.shipped.as_ref().unwrap().display(),
+            result.shipped_attempt.unwrap_or(0),
+            result.shipped_score.unwrap_or(0.0)
+        );
+        if let Some(n) = &result.note {
+            println!("note: {n}");
+        }
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "gamut shot edit: no attempt shipped. {}",
+            result.note.as_deref().unwrap_or("(no note)")
+        );
+        ExitCode::from(1)
     }
 }
 

@@ -105,14 +105,19 @@ impl VeoModel {
     /// alias.
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
-            "veo" | "veo-3.1" | "veo3.1" | "standard" | MODEL_VEO_3_1_STANDARD => {
-                Ok(VeoModel::Standard)
-            }
-            "veo-fast" | "veo-3.1-fast" | "fast" | MODEL_VEO_3_1_FAST => Ok(VeoModel::Fast),
-            "veo-lite" | "veo-3.1-lite" | "lite" | MODEL_VEO_3_1_LITE => Ok(VeoModel::Lite),
+            "veo" | "veo-3.1" | "veo3.1" | "standard"
+            | "google-veo" | "google-veo-3.1"
+            | MODEL_VEO_3_1_STANDARD => Ok(VeoModel::Standard),
+            "veo-fast" | "veo-3.1-fast" | "fast"
+            | "google-veo-fast" | "google-veo-3.1-fast"
+            | MODEL_VEO_3_1_FAST => Ok(VeoModel::Fast),
+            "veo-lite" | "veo-3.1-lite" | "lite"
+            | "google-veo-lite" | "google-veo-3.1-lite"
+            | MODEL_VEO_3_1_LITE => Ok(VeoModel::Lite),
             other => Err(format!(
                 "unknown Veo model '{other}'. want one of: \
-                 veo|veo-3.1, veo-fast|veo-3.1-fast, veo-lite|veo-3.1-lite"
+                 veo|veo-3.1|google-veo-3.1, veo-fast|veo-3.1-fast|google-veo-3.1-fast, \
+                 veo-lite|veo-3.1-lite|google-veo-3.1-lite"
             )),
         }
     }

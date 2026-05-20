@@ -35,6 +35,7 @@ pub mod backends;
 pub mod c2pa_credentials;
 pub mod compose;
 pub mod director;
+pub mod edit;
 pub mod grammar;
 pub mod image_analysis;
 pub mod inline_video;

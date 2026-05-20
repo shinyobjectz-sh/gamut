@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use gamut::backends::elevenlabs::{ElevenLabsClient, ElevenLabsMusicAdapter};
 use gamut::backends::fal::{FalClient, FalMusicGenAdapter};
+use gamut::backends::google::{GoogleAiClient, GoogleLyriaAdapter, LyriaModel};
 use gamut::backends::music::{RefConditionedMusicGenBackend, RefConditionedMusicRequest};
 use gamut::backends::udio::UdioMusicAdapter;
 use gamut::backends::{BackendError, RunMode};
@@ -77,6 +78,32 @@ pub fn run(op: MusicOp) -> ExitCode {
             };
 
             let outcome = match backend.as_str() {
+                "google-lyria" | "google-lyria-3-pro" | "lyria" | "lyria-pro"
+                | "google-lyria-3-clip" | "lyria-clip" => {
+                    let model = match LyriaModel::parse(&backend) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(3);
+                        }
+                    };
+                    let client = if dry_run {
+                        GoogleAiClient::with_key("dry-run", &cache)
+                    } else {
+                        match GoogleAiClient::from_env(&cache) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("backend {backend}: {e}");
+                                if let BackendError::MissingCredential(name) = &e {
+                                    eprintln!("set {name} or pass --dry-run to preview.");
+                                }
+                                return ExitCode::from(2);
+                            }
+                        }
+                    };
+                    let adapter = GoogleLyriaAdapter::new(client, model);
+                    adapter.generate(&req, mode)
+                }
                 "elevenlabs" | "elevenlabs-music" => {
                     let client = if dry_run {
                         ElevenLabsClient::with_key("dry-run", &cache)
@@ -127,7 +154,11 @@ pub fn run(op: MusicOp) -> ExitCode {
                     adapter.generate(&req, mode)
                 }
                 other => {
-                    eprintln!("unknown --backend '{other}', want elevenlabs|udio|fal-musicgen");
+                    eprintln!(
+                        "unknown --backend '{other}', want \
+                         google-lyria|google-lyria-3-pro|google-lyria-3-clip|\
+                         elevenlabs|udio|fal-musicgen"
+                    );
                     return ExitCode::from(3);
                 }
             };
